@@ -43,5 +43,7 @@ class ReasonCode(StrEnum):
     UNREADABLE = "unreadable"
     NOT_RESUME = "not_resume"
     SCORING_FAILED = "scoring_failed"
+    RATE_LIMITED = "rate_limited"
+    MODEL_UNAVAILABLE = "model_unavailable"
     RECRUITER_OVERRIDE = "recruiter_override"
     RECRUITER_REVIEW = "recruiter_review"

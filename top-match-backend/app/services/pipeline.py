@@ -18,7 +18,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.exceptions import EvaluationFailedError, InvalidResumeError
+from app.core.exceptions import (
+    EvaluationFailedError,
+    ModelRateLimitedError,
+    ModelUnavailableError,
+)
 from app.db.session import SessionLocal
 from app.integrations import storage
 from app.integrations.llm import EvaluationCompleter, JobLike
@@ -187,24 +191,38 @@ async def _resume(
     kept for the recruiter. Only the number of removed lines is recorded.
     """
     phase = ScreeningPhase.RESUME
-    unreadable = "Resume text could not be read"
     try:
-        ingestion = await extract_text(await storage.get(storage_key))
-    except (InvalidResumeError, OSError, ValueError) as exc:
-        _log_failure("ingestion", application_id, exc)
-        return _error(phase, ReasonCode.UNREADABLE, unreadable)
+        pdf_bytes = await storage.get(storage_key)
+    except (OSError, ValueError) as exc:
+        return _unreadable(application_id, exc)
+    try:
+        ingestion = await extract_text(pdf_bytes)
+    except Exception as exc:
+        # Rendering and OCR depend only on the file, so a retry would fail the same way.
+        # Anything raised here (PdfiumError, TesseractError, ...) must not leave the row
+        # processing for the stuck sweep to retry forever.
+        return _unreadable(application_id, exc)
     if ingestion.too_empty:
-        return _error(phase, ReasonCode.UNREADABLE, unreadable)
+        return _error(phase, ReasonCode.UNREADABLE, _UNREADABLE)
 
     redaction = redact_resume(ingestion.text)
-    redaction_evidence = {"redacted_lines": redaction.removed_lines}
+    redaction_evidence: dict[str, Any] = {"redacted_lines": redaction.removed_lines}
     try:
         async with _semaphore():
             result = await evaluation_service.evaluate(job, redaction.text, completer=completer)
     except EvaluationFailedError as exc:
         _log_failure("evaluation", application_id, exc)
-        run = _error(phase, ReasonCode.SCORING_FAILED, "Scoring failed")
-        return replace(run, evidence=redaction_evidence, extracted_text=ingestion.text)
+        if isinstance(exc, ModelRateLimitedError):
+            run = _error(phase, ReasonCode.RATE_LIMITED, _RATE_LIMITED)
+        elif isinstance(exc, ModelUnavailableError):
+            run = _error(phase, ReasonCode.MODEL_UNAVAILABLE, _MODEL_UNAVAILABLE)
+        else:
+            run = _error(phase, ReasonCode.SCORING_FAILED, "Scoring failed")
+        return replace(
+            run,
+            evidence={**redaction_evidence, "error": _error_name(exc)},
+            extracted_text=ingestion.text,
+        )
 
     version = screening.config_version(
         {"description": job.description, "requirements": job.requirements}
@@ -231,13 +249,30 @@ async def _resume(
     )
 
 
+_UNREADABLE = "Resume text could not be read"
+_RATE_LIMITED = "Scoring failed: the AI model's usage limit was reached. Retry later."
+_MODEL_UNAVAILABLE = "Scoring failed: the AI model is overloaded right now. Retry in a few minutes."
+
+
+def _unreadable(application_id: UUID, exc: BaseException) -> PhaseRun:
+    _log_failure("ingestion", application_id, exc)
+    run = _error(ScreeningPhase.RESUME, ReasonCode.UNREADABLE, _UNREADABLE)
+    return replace(run, evidence={"error": _error_name(exc)})
+
+
+def _error_name(exc: BaseException) -> str:
+    """Type of the underlying error, e.g. GoogleRateLimitError under EvaluationFailedError."""
+    return type(exc.__cause__ or exc).__name__
+
+
 def _log_failure(stage: str, application_id: UUID, exc: BaseException) -> None:
-    # Exception text can carry resume or model output, so only the type is logged (Rule 4).
+    # Exception text can carry resume or model output, so only types are logged (Rule 4).
     logger.warning(
-        "resume phase failed stage=%s application_id=%s error=%s",
+        "resume phase failed stage=%s application_id=%s error=%s cause=%s",
         stage,
         application_id,
         type(exc).__name__,
+        _error_name(exc),
     )
 
 
@@ -254,11 +289,51 @@ async def _scope(session: AsyncSession | None) -> AsyncIterator[AsyncSession]:
         yield owned
 
 
-async def _load(session: AsyncSession, application_id: UUID) -> Application | None:
-    application = await applications_repo.get_by_id(session, application_id, populate_existing=True)
+async def _load(
+    session: AsyncSession, application_id: UUID, *, for_update: bool = False
+) -> Application | None:
+    application = await applications_repo.get_by_id(
+        session, application_id, populate_existing=True, for_update=for_update
+    )
     if application is None or application.job is None:
         return None
     return application
+
+
+@asynccontextmanager
+async def _heartbeat(application_id: UUID, session: AsyncSession | None) -> AsyncIterator[None]:
+    """Keep refreshing processing_started_at while OCR and the model run.
+
+    The resume phase can outlast STUCK_APPLICATION_MINUTES (waiting for an LLM slot, model
+    retries). Without a heartbeat the stuck sweep would start a second run of a live one.
+    """
+    stop = asyncio.Event()
+
+    async def beat() -> None:
+        while True:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=settings.PROCESSING_HEARTBEAT_SECONDS)
+                return
+            except TimeoutError:
+                pass
+            try:
+                async with _scope(session) as active:
+                    await applications_repo.touch_processing(active, application_id)
+                    await active.commit()
+            except Exception as exc:
+                logger.warning(
+                    "processing heartbeat failed application_id=%s error=%s",
+                    application_id,
+                    type(exc).__name__,
+                )
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        # Let an in-flight update finish rather than cancelling it mid-query.
+        stop.set()
+        await task
 
 
 async def _record(session: AsyncSession, application: Application, run: PhaseRun) -> None:
@@ -313,7 +388,8 @@ async def process_application(
         ):
             return
         application = await _load(active, application_id)
-        if application is None:
+        if application is None or application.status != ApplicationStatus.PROCESSING:
+            # Another run finished it between our claim and this read.
             return
         start = phase_after(application.current_phase)
         if start is None:
@@ -337,11 +413,17 @@ async def process_application(
     if storage_key is None:
         run = _error(ScreeningPhase.RESUME, ReasonCode.MISSING_FILE, "Resume file is missing")
     else:
-        run = await _resume(application_id, storage_key, job, completer)
+        async with _heartbeat(application_id, session):
+            run = await _resume(application_id, storage_key, job, completer)
     async with _scope(session) as active:
-        application = await _load(active, application_id)
-        if application is not None:
+        # Lock the row so two runs of one application cannot both write a result.
+        application = await _load(active, application_id, for_update=True)
+        if application is not None and application.status == ApplicationStatus.PROCESSING:
             await _record(active, application, run)
+            return
+        # Another run already finished it; keep that result.
+        logger.info("dropped stale resume result application_id=%s", application_id)
+        await active.rollback()
 
 
 async def recover_stuck_applications(
@@ -350,16 +432,21 @@ async def recover_stuck_applications(
     completer: EvaluationCompleter | None = None,
 ) -> list[UUID]:
     cutoff = datetime.now(UTC) - timedelta(minutes=settings.STUCK_APPLICATION_MINUTES)
-
-    async def _run(active: AsyncSession) -> list[UUID]:
+    async with _scope(session) as active:
         ids = await applications_repo.list_stuck_ids(active, cutoff)
-        for application_id in ids:
+    for application_id in ids:
+        try:
             await process_application(
-                application_id, active, reclaim_processing=True, completer=completer
+                application_id, session, reclaim_processing=True, completer=completer
             )
-        return ids
-
-    if session is not None:
-        return await _run(session)
-    async with SessionLocal() as owned:
-        return await _run(owned)
+        except Exception as exc:
+            # One broken application must not stop the rest from being recovered. It stays
+            # processing and is picked up again by the next sweep.
+            logger.error(
+                "stuck application recovery failed application_id=%s error=%s",
+                application_id,
+                type(exc).__name__,
+            )
+            if session is not None:
+                await session.rollback()
+    return ids

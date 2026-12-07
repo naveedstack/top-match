@@ -80,6 +80,14 @@ class EvaluationFailedError(Exception):
     """Raised when Gemini evaluation fails after retries."""
 
 
+class ModelRateLimitedError(EvaluationFailedError):
+    """Raised when Gemini rejects the call for quota and asks for a longer wait than we allow."""
+
+
+class ModelUnavailableError(EvaluationFailedError):
+    """Raised when every configured Gemini model is overloaded (503) or out of quota."""
+
+
 class ApplicationNotFoundError(Exception):
     """Raised when an application is missing or is not owned by the current recruiter."""
 

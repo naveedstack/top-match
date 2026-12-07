@@ -197,7 +197,9 @@ Questions, conditions and requirements text are checked against
 Runs with no database session open, so OCR and the model call do not hold a connection.
 
 1. **OCR** (`services/ingestion.extract_text`): each page is rendered to an image at `OCR_DPI`
-   (150), capped at `OCR_MAX_PAGE_PIXELS`, and read with Tesseract. Only text visible on the
+   (150) and read with Tesseract. Oversized pages are rendered at a lower scale so the bitmap
+   never exceeds `OCR_MAX_PAGE_PIXELS`; rendering first and shrinking afterwards would need
+   gigabytes for a large page. Only text visible on the
    rendered page reaches the model; the PDF text layer, metadata and hidden text never do
    (Rule 2).
 2. **Redaction** (`services/redaction.redact_resume`): lines with personal details (date of
@@ -205,16 +207,31 @@ Runs with no database session open, so OCR and the model call do not hold a conn
    S/O, D/O, photo captions) are replaced with `[removed]`. The model sees, and quotes are
    verified against, the redacted text. `extracted_text` keeps the original for the recruiter;
    `phase_results.evidence.redacted_lines` records only the count.
-3. Under 40 characters of text → `failed` · `unreadable`. A PDF that cannot be rendered gets
-   the same result.
+3. Under 40 characters of text → `failed` · `unreadable`. A PDF that cannot be rendered or
+   OCR'd gets the same result, whatever the error, with its type in
+   `phase_results.evidence.error`. A storage read error other than a missing file is treated as
+   transient: the run stops, the row stays `processing`, and the stuck sweep retries it.
 4. **Model call** (`services/evaluation.evaluate` → `integrations/llm.GeminiEvaluationCompleter`):
    - At most `LLM_MAX_CONCURRENCY` (2) calls run at once per process.
    - Temperature 0, structured output parsed into `ModelEvaluation`.
-   - Timeout `LLM_TIMEOUT_SECONDS` (60); up to `LLM_MAX_ATTEMPTS` (3) attempts with exponential
-     backoff on timeouts, 5xx, and invalid output. Rate-limit (429) errors are not retried yet.
+   - Timeout `LLM_TIMEOUT_SECONDS` (60); up to `LLM_MAX_ATTEMPTS` (4) attempts with exponential
+     backoff (2–30 s) on timeouts, 5xx, and invalid output. The Gemini SDK's own retries are
+     turned off so this is the only retry loop.
+   - Rate limits (429): when Gemini's `RetryInfo` asks for at most
+     `LLM_RATE_LIMIT_MAX_WAIT_SECONDS` (60), the call waits that long and retries. A longer
+     wait (a daily quota) fails at once.
+   - Fallback models: if `GEMINI_MODEL` still fails after its attempts (overloaded with a 503
+     "high demand", out of quota, retired, or any other error), each model in
+     `GEMINI_FALLBACK_MODELS` is tried in turn with the same retry rules. The evaluation's
+     `model_name` records the model that actually scored the resume.
    - The resume is wrapped in `<<<RESUME>>>` / `<<<END RESUME>>>` and the prompt says to treat
      it as data. The prompt version is `app/prompts/evaluation.PROMPT_VERSION`.
-   - Any failure after retries → `failed` · `scoring_failed`. The OCR text is kept.
+   - Judged across every model tried: only rate limits → `failed` · `rate_limited` ("the AI
+     model's usage limit was reached"); only rate limits and overloads → `failed` ·
+     `model_unavailable` ("the AI model is overloaded right now"). Any other failure →
+     `failed` · `scoring_failed`. The OCR text
+     is kept, and the underlying error type (e.g. `GoogleRateLimitError`, `TimeoutError`) is in
+     `phase_results.evidence.error` and the log line.
 5. **Checks on the model's answer** (`services/evaluation._from_completion`):
    - `is_resume = false` → `refused` · `not_resume`, with the model's refusal reason.
    - Each citation quote must appear in the redacted text (case- and whitespace-insensitive);
@@ -233,7 +250,7 @@ Runs with no database session open, so OCR and the model call do not hold a conn
 stateDiagram-v2
     [*] --> received: submit
     received --> processing: claim
-    processing --> failed: accept error / unreadable / scoring_failed
+    processing --> failed: accept error / unreadable / scoring_failed / rate_limited / model_unavailable
     processing --> knocked_out: knockout fail
     processing --> refused: not a resume
     processing --> scored: resume pass or review
@@ -249,7 +266,7 @@ stateDiagram-v2
 | `status` | `received`, `processing`, `scored`, `knocked_out`, `refused`, `failed` |
 | `current_phase` | Furthest phase reached. A run resumes after it. |
 | `stopped_phase` | Phase that stopped the run. Cleared on retry/override. |
-| `stop_code` | `ReasonCode` value: `missing_file`, `knockout_failed`, `unreadable`, `not_resume`, `scoring_failed` |
+| `stop_code` | `ReasonCode` value: `missing_file`, `knockout_failed`, `unreadable`, `not_resume`, `scoring_failed`, `rate_limited`, `model_unavailable` |
 | `stop_reason` | Text shown to the recruiter |
 | `processing_started_at` | Last progress time, used by the stuck sweep |
 | `reviewed_at` | Set by "Mark reviewed" |
@@ -265,7 +282,13 @@ stateDiagram-v2
 - `processing` rows with no progress (`processing_started_at`) for 5 minutes.
 
 Each is resumed with `reclaim_processing=True` from the phase after `current_phase`, so
-finished phases are not repeated.
+finished phases are not repeated. Each application is recovered on its own: one that raises
+is logged and left for the next sweep without stopping the others.
+
+A live run is not reclaimed: while OCR and the model run, the pipeline refreshes
+`processing_started_at` every `PROCESSING_HEARTBEAT_SECONDS` (60). If two runs of one
+application do overlap, the final write locks the row and only the first to finish is saved;
+a later result for an application that is no longer `processing` is dropped.
 
 ## 7. Recruiter actions
 

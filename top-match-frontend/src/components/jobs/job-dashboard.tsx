@@ -18,6 +18,7 @@ import { useExportJob, useJob, useLeaderboard } from "@/hooks/use-jobs";
 import { getApiErrorMessage, isNotFoundError } from "@/lib/api-error";
 import { cn } from "@/lib/cn";
 import { csvFilenameFromTitle, downloadTextFile } from "@/lib/download";
+import { DEFAULT_LIMIT, parseLimit, parseOffset } from "@/lib/pagination";
 import {
   PHASE_LABEL,
   SCREENING_PHASES,
@@ -55,26 +56,8 @@ const COUNT_CARDS: Array<{
   { status: "failed", icon: "error_outline" },
 ];
 
-const DEFAULT_LIMIT = 50;
-const MIN_LIMIT = 1;
-const MAX_LIMIT = 100;
 const MIN_TOP_N = 1;
 const MAX_TOP_N = 500;
-function parseLimit(raw: string | null): number {
-  const value = Number(raw);
-  if (!Number.isInteger(value)) {
-    return DEFAULT_LIMIT;
-  }
-  return Math.min(MAX_LIMIT, Math.max(MIN_LIMIT, value));
-}
-
-function parseOffset(raw: string | null): number {
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    return 0;
-  }
-  return value;
-}
 
 function parseStatus(raw: string | null): StatusFilter {
   if (raw === ALL_STATUSES) {

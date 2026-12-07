@@ -30,11 +30,21 @@ def validate_pdf(data: bytes, max_pages: int | None = None) -> int:
     return page_count
 
 
-def render_pages(data: bytes) -> list[Image.Image]:
-    """Rasterize each page to a bitmap so hidden PDF text cannot reach OCR."""
+def render_scale(width: float, height: float) -> float:
+    """OCR_DPI scale for a page of this size in points, lowered to fit OCR_MAX_PAGE_PIXELS."""
     scale = settings.OCR_DPI / 72
-    max_pixels = settings.OCR_MAX_PAGE_PIXELS
+    pixels = width * height * scale * scale
+    if pixels > settings.OCR_MAX_PAGE_PIXELS:
+        scale *= (settings.OCR_MAX_PAGE_PIXELS / pixels) ** 0.5
+    return scale
 
+
+def render_pages(data: bytes) -> list[Image.Image]:
+    """Rasterize each page to a bitmap so hidden PDF text cannot reach OCR.
+
+    The pixel cap is applied before rendering: an oversized page (a 100-inch page is a valid
+    PDF) rendered at full DPI first needs gigabytes of memory.
+    """
     try:
         document = PdfDocument(data)
     except PdfiumError as exc:
@@ -45,18 +55,11 @@ def render_pages(data: bytes) -> list[Image.Image]:
         for index in range(len(document)):
             page = document[index]
             try:
-                bitmap = page.render(scale=scale)
-                image = bitmap.to_pil().convert("RGB")
+                width, height = page.get_size()
+                bitmap = page.render(scale=render_scale(width, height))
+                images.append(bitmap.to_pil().convert("RGB"))
             finally:
                 page.close()
-            pixel_count = image.width * image.height
-            if pixel_count > max_pixels:
-                ratio = (max_pixels / pixel_count) ** 0.5
-                image = image.resize(
-                    (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
-                    Image.Resampling.LANCZOS,
-                )
-            images.append(image)
     finally:
         document.close()
     return images

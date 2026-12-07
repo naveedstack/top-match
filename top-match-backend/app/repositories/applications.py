@@ -18,7 +18,11 @@ async def get_by_job_and_email(
 
 
 async def get_by_id(
-    session: AsyncSession, application_id: UUID, *, populate_existing: bool = False
+    session: AsyncSession,
+    application_id: UUID,
+    *,
+    populate_existing: bool = False,
+    for_update: bool = False,
 ) -> Application | None:
     stmt = (
         select(Application)
@@ -32,6 +36,8 @@ async def get_by_id(
     )
     if populate_existing:
         stmt = stmt.execution_options(populate_existing=True)
+    if for_update:
+        stmt = stmt.with_for_update(of=Application)
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
@@ -83,6 +89,21 @@ async def claim_for_processing(
     if claimed:
         await session.commit()
     return claimed
+
+
+async def touch_processing(session: AsyncSession, application_id: UUID) -> bool:
+    """Refresh the stuck-sweep clock of a row that is still processing."""
+    result = await session.execute(
+        update(Application)
+        .where(
+            Application.id == application_id,
+            Application.status == ApplicationStatus.PROCESSING,
+        )
+        .values(processing_started_at=datetime.now(UTC))
+        .returning(Application.id)
+        .execution_options(synchronize_session=False)
+    )
+    return result.scalar_one_or_none() is not None
 
 
 async def delete(session: AsyncSession, application: Application) -> None:

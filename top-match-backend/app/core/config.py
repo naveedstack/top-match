@@ -25,10 +25,17 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_DAYS: int = 7
 
     GEMINI_MODEL: str = "gemini-3.8-flash"
+    # Tried in order when GEMINI_MODEL still fails after its retries: overloaded (503),
+    # out of quota, or retired. JSON list in .env, e.g. ["gemini-3.5-flash"].
+    GEMINI_FALLBACK_MODELS: list[str] = []
     LLM_TIMEOUT_SECONDS: int = 60
-    LLM_MAX_ATTEMPTS: int = 3
+    LLM_MAX_ATTEMPTS: int = 4
     LLM_MAX_CONCURRENCY: int = 2
+    # A 429 asking for a longer wait (a daily quota) fails at once instead of retrying.
+    LLM_RATE_LIMIT_MAX_WAIT_SECONDS: int = 60
     STUCK_APPLICATION_MINUTES: int = 5
+    # How often a running resume phase refreshes processing_started_at for the stuck sweep.
+    PROCESSING_HEARTBEAT_SECONDS: float = 60
     PIPELINE_ENABLED: bool = True
     RESUME_TOKEN_MINUTES: int = 15
     RETENTION_DAYS: int = 30

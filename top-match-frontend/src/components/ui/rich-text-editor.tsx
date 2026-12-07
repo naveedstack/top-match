@@ -3,7 +3,7 @@
 import Placeholder from "@tiptap/extension-placeholder";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import { useId, useRef } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/icon";
 import { cn } from "@/lib/cn";
@@ -33,10 +33,12 @@ export function RichTextEditor({
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
-  const editor = useEditor({
-    immediatelyRender: false,
-    shouldRerenderOnTransaction: true,
-    extensions: [
+  // useEditor calls editor.setOptions on any render where an option is a new object, which
+  // re-applies the props and flushes pending input. The parent re-renders on every keystroke,
+  // so options keep their identity across renders. `value` only seeds the editor, as before.
+  const [initialContent] = useState(() => toEditorHtml(value));
+  const extensions = useMemo(
+    () => [
       StarterKit.configure({
         heading: { levels: [2, 3] },
         code: false,
@@ -48,8 +50,10 @@ export function RichTextEditor({
         placeholder: placeholder ?? "",
       }),
     ],
-    content: toEditorHtml(value),
-    editorProps: {
+    [placeholder],
+  );
+  const editorProps = useMemo(
+    () => ({
       attributes: {
         id: editorId,
         role: "textbox",
@@ -59,7 +63,16 @@ export function RichTextEditor({
         "aria-labelledby": `${editorId}-label`,
         class: "rich-text min-h-36 px-3.5 py-2.5 text-body-md text-on-surface outline-none",
       },
-    },
+    }),
+    [editorId, required, error],
+  );
+
+  const editor = useEditor({
+    immediatelyRender: false,
+    shouldRerenderOnTransaction: true,
+    extensions,
+    content: initialContent,
+    editorProps,
     onUpdate: ({ editor: current }) => {
       onChangeRef.current(current.isEmpty ? "" : current.getHTML());
     },

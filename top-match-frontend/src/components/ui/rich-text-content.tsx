@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import DOMPurify from "dompurify";
 
 import { cn } from "@/lib/cn";
@@ -13,20 +13,22 @@ type RichTextContentProps = {
   className?: string;
 };
 
-export function RichTextContent({ html, className }: RichTextContentProps) {
-  const [markup, setMarkup] = useState<string | null>(null);
+function subscribeNever() {
+  return () => {};
+}
 
-  useEffect(() => {
-    if (!looksLikeHtml(html)) {
-      return;
-    }
-    setMarkup(
-      DOMPurify.sanitize(html, {
-        ALLOWED_TAGS,
-        ALLOWED_ATTR: [],
-      }),
-    );
-  }, [html]);
+export function RichTextContent({ html, className }: RichTextContentProps) {
+  // DOMPurify needs the browser DOM, so the server and hydration render plain text and the
+  // client sanitizes during render. Sanitizing in an effect re-rendered after every change;
+  // under the live job preview that piled up while typing until React's nested-update limit.
+  const isClient = useSyncExternalStore(subscribeNever, () => true, () => false);
+  const markup = useMemo(
+    () =>
+      isClient && looksLikeHtml(html)
+        ? DOMPurify.sanitize(html, { ALLOWED_TAGS, ALLOWED_ATTR: [] })
+        : null,
+    [isClient, html],
+  );
 
   if (!looksLikeHtml(html) || markup === null) {
     return (

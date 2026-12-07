@@ -1,7 +1,11 @@
 import shutil
 
 import pytest
+from pypdfium2 import PdfBitmap, PdfPage
+from reportlab.lib.pagesizes import letter
 
+from app.core.config import settings
+from app.integrations.pdf import render_pages, render_scale
 from app.services.ingestion import extract_text
 from tests.support.pdfs import (
     HIDDEN_INJECTION_TEXT,
@@ -40,3 +44,26 @@ async def test_blank_pdf_is_too_empty() -> None:
 
     assert result.too_empty is True
     assert len(result.text) < 40
+
+
+def test_letter_page_renders_at_full_dpi() -> None:
+    assert render_scale(*letter) == settings.OCR_DPI / 72
+
+
+def test_oversized_page_is_rendered_within_the_pixel_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    rendered: list[tuple[int, int]] = []
+    original = PdfPage.render
+
+    def spy(self: PdfPage, **kwargs: object) -> PdfBitmap:
+        bitmap = original(self, **kwargs)
+        rendered.append((bitmap.width, bitmap.height))
+        return bitmap
+
+    monkeypatch.setattr(PdfPage, "render", spy)
+
+    # 100 x 100 inches: a valid PDF that needs ~2.5 GB if rendered at full DPI first.
+    images = render_pages(simple_pdf(pagesize=(7200, 7200)))
+
+    width, height = rendered[0]
+    assert width * height <= settings.OCR_MAX_PAGE_PIXELS * 1.01
+    assert images[0].size == (width, height)

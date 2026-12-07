@@ -6,14 +6,60 @@ on:
     paths:
       - "top-match-backend/**"
       - ".github/workflows/deploy-backend.yml"
+      - ".github/scripts/ssm-run.sh"
+  pull_request:
+    paths:
+      - "top-match-backend/**"
+      - ".github/workflows/deploy-backend.yml"
+      - ".github/scripts/ssm-run.sh"
 
-permissions:
-  id-token: write
-  contents: read
+concurrency:
+  # One deploy at a time; a newer push supersedes a queued one.
+  group: deploy-backend
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  INSTANCE_ID: i-042c39cb0afb49dc9
+  ECR_REPOSITORY: topmatch-api
+  HEALTH_URL: https://topmatchapi.duckdns.org/api/v1/health/ready
 
 jobs:
-  deploy:
+  check:
+    name: Lint and types
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: top-match-backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: top-match-backend/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format
+        run: uv run ruff format --check .
+
+      - name: mypy
+        run: uv run mypy app
+
+  deploy:
+    name: Build and deploy
+    # Pull requests get the checks above but never touch production.
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -21,7 +67,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::436624560263:role/github-action-topmatch
-          aws-region: ap-south-1
+          aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr
@@ -31,17 +77,56 @@ jobs:
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
-          docker build -t $REGISTRY/topmatch-api:${{ github.sha }} -t $REGISTRY/topmatch-api:latest top-match-backend
-          docker push $REGISTRY/topmatch-api:${{ github.sha }}
-          docker push $REGISTRY/topmatch-api:latest
+          IMAGE="$REGISTRY/$ECR_REPOSITORY"
+          docker build -t "$IMAGE:${{ github.sha }}" -t "$IMAGE:latest" .
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+        working-directory: top-match-backend
 
-      - name: Restart the container
+      # deploy.sh migrates in a throwaway container first and only swaps the
+      # running container if that succeeds, so a failed migration is not an outage.
+      - name: Migrate and restart on EC2
+        id: restart
         run: |
-          COMMAND_ID=$(aws ssm send-command \
-            --instance-ids i-042c39cb0afb49dc9 \
-            --document-name AWS-RunShellScript \
-            --parameters 'commands=["bash /home/ec2-user/deploy.sh"]' \
-            --query Command.CommandId --output text)
-          aws ssm wait command-executed \
-            --command-id "$COMMAND_ID" \
-            --instance-id i-042c39cb0afb49dc9
+          .github/scripts/ssm-run.sh "$INSTANCE_ID" \
+            "bash /home/ec2-user/deploy.sh ${{ github.sha }}" \
+            "deploy ${{ github.sha }}"
+
+      - name: Wait for the API to come back
+        id: health
+        run: |
+          for attempt in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || echo 000)
+            if [ "$code" = "200" ]; then
+              echo "healthy after ${attempt} attempt(s)"
+              exit 0
+            fi
+            echo "attempt ${attempt}: HTTP ${code}"
+            sleep 5
+          done
+          echo "::error::API did not return 200 from $HEALTH_URL within ~150s"
+          exit 1
+
+      # Only reachable when the container swapped but never became healthy.
+      # A failed migration aborts in the step above, leaving the old container up.
+      - name: Roll back
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          .github/scripts/ssm-run.sh "$INSTANCE_ID" \
+            "bash /home/ec2-user/deploy.sh rollback" \
+            "rollback from ${{ github.sha }}"
+          echo "::error::Deploy of ${{ github.sha }} was rolled back to the previous image."
+
+      - name: Confirm rollback is healthy
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          for attempt in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || echo 000)
+            if [ "$code" = "200" ]; then
+              echo "rollback healthy after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Rollback did not become healthy either. The API is DOWN."
+          exit 1
