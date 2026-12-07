@@ -12,6 +12,8 @@ on:
       - "top-match-backend/**"
       - ".github/workflows/deploy-backend.yml"
       - ".github/scripts/ssm-run.sh"
+  # "Run workflow" button in GitHub Actions: redeploy main without a new commit.
+  workflow_dispatch:
 
 concurrency:
   # One deploy at a time; a newer push supersedes a queued one.
@@ -53,8 +55,9 @@ jobs:
 
   deploy:
     name: Build and deploy
-    # Pull requests get the checks above but never touch production.
-    if: github.event_name == 'push'
+    # Pull requests get the checks above but never touch production. A manual run
+    # deploys only from main, the one branch the AWS role trusts.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: check
     runs-on: ubuntu-latest
     permissions:
