@@ -10,11 +10,19 @@ from app.core.notices import AI_SCREENING_NOTICE, SCREENING_DISCLAIMER, privacy_
 from app.models import Job, JobStatus, Recruiter
 from app.repositories import jobs as jobs_repo
 from app.repositories import phase_results as phase_results_repo
-from app.schemas.forms import FormField, dump_form_fields, parse_form_fields
+from app.schemas.forms import (
+    FormField,
+    StandardFields,
+    dump_form_fields,
+    parse_form_fields,
+    parse_standard_fields,
+)
 from app.schemas.jobs import (
     ApplicationCounts,
     ConditionKnockoutCount,
     FormWarningItem,
+    GuardrailViolationItem,
+    JobCheckResponse,
     JobCreate,
     JobDetailResponse,
     JobListItemResponse,
@@ -26,6 +34,7 @@ from app.services import conditions, guardrail
 from app.services.screening import form_warnings
 
 _SLUG_ATTEMPTS = 8
+_FORM_KEYS = frozenset({"form_fields", "standard_fields"})
 
 
 def public_apply_url(company_slug: str, slug: str) -> str:
@@ -48,13 +57,45 @@ def _warnings(fields: list[FormField]) -> list[FormWarningItem]:
     return warnings
 
 
-def _enforce_guardrail(requirements: str | None, fields: list[FormField] | None) -> None:
-    violations = [
+def _violations(
+    description: str | None,
+    requirements: str | None,
+    fields: list[FormField] | None,
+    standard: StandardFields | None = None,
+) -> list[guardrail.GuardrailViolation]:
+    return [
+        *guardrail.check_description(description or ""),
         *guardrail.check_requirements(requirements or ""),
         *guardrail.check_form_fields(fields or []),
+        *guardrail.check_standard_fields(standard),
     ]
+
+
+def _enforce_guardrail(
+    description: str | None,
+    requirements: str | None,
+    fields: list[FormField] | None,
+    standard: StandardFields | None = None,
+) -> None:
+    violations = _violations(description, requirements, fields, standard)
     if violations:
         raise ProtectedCharacteristicError([item.dump() for item in violations])
+
+
+def check_job(data: JobCreate) -> JobCheckResponse:
+    """The review step's preview of save-time warnings and guardrail blocks. Saves nothing."""
+    return JobCheckResponse(
+        form_warnings=[
+            FormWarningItem(field_id=item.field_id, message=item.message)
+            for item in form_warnings(data.form_fields)
+        ],
+        guardrail_errors=[
+            GuardrailViolationItem(**item.dump())
+            for item in _violations(
+                data.description, data.requirements, data.form_fields, data.standard_fields
+            )
+        ],
+    )
 
 
 def to_job_response(job: Job, recruiter: Recruiter) -> JobResponse:
@@ -65,6 +106,7 @@ def to_job_response(job: Job, recruiter: Recruiter) -> JobResponse:
         description=job.description,
         requirements=job.requirements,
         form_fields=fields,
+        standard_fields=parse_standard_fields(job.standard_fields).clamped(len(fields)),
         form_warnings=_warnings(fields),
         company_slug=recruiter.company_slug,
         public_slug=job.public_slug,
@@ -85,12 +127,14 @@ def public_form_fields(raw: object) -> list[FormField]:
 
 
 def to_public_response(job: Job) -> PublicJobResponse:
+    fields = parse_form_fields(job.form_fields)
     return PublicJobResponse(
         title=job.title,
         description=job.description,
         requirements=job.requirements,
         form_fields=public_form_fields(job.form_fields),
-        before_you_apply=conditions.before_you_apply(parse_form_fields(job.form_fields)),
+        standard_fields=parse_standard_fields(job.standard_fields).clamped(len(fields)),
+        before_you_apply=conditions.before_you_apply(fields),
         company_slug=job.recruiter.company_slug,
         status=job.status,
         privacy_notice=privacy_notice(),
@@ -115,13 +159,14 @@ async def get_owned_job(session: AsyncSession, job_id: UUID, recruiter_id: UUID)
 
 
 async def create_job(session: AsyncSession, recruiter: Recruiter, data: JobCreate) -> Job:
-    _enforce_guardrail(data.requirements, data.form_fields)
+    _enforce_guardrail(data.description, data.requirements, data.form_fields, data.standard_fields)
     job = Job(
         recruiter_id=recruiter.id,
         title=data.title,
         description=data.description,
         requirements=data.requirements,
         form_fields=dump_form_fields(data.form_fields),
+        standard_fields=data.standard_fields.model_dump(mode="json"),
         public_slug=await _unique_slug(session),
         status=JobStatus.OPEN,
     )
@@ -183,11 +228,14 @@ async def update_job(
 ) -> Job:
     job = await get_owned_job(session, job_id, recruiter_id)
     updates = data.model_dump(exclude_unset=True)
+    # Field order is part of the form, so it locks with the questions.
+    if _FORM_KEYS & updates.keys() and await jobs_repo.has_applications(session, job.id):
+        raise FormLockedError
     if "form_fields" in updates:
-        if await jobs_repo.has_applications(session, job.id):
-            raise FormLockedError
         updates["form_fields"] = dump_form_fields(data.form_fields or [])
-    _enforce_guardrail(data.requirements, data.form_fields)
+    if data.standard_fields is not None:
+        updates["standard_fields"] = data.standard_fields.model_dump(mode="json")
+    _enforce_guardrail(data.description, data.requirements, data.form_fields, data.standard_fields)
     for field, value in updates.items():
         setattr(job, field, value)
     await session.commit()

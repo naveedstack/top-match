@@ -4,7 +4,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import ApplicationStatus, JobStatus
-from app.schemas.forms import FormField, validate_form_fields
+from app.schemas.forms import FormField, StandardFields, validate_form_fields
 
 
 def _require_stripped(value: str) -> str:
@@ -19,6 +19,8 @@ class JobCreate(BaseModel):
     description: str = Field(min_length=1)
     requirements: str = Field(min_length=1)
     form_fields: list[FormField] = Field(default_factory=list)
+    # Where email and resume sit among form_fields, and their wording.
+    standard_fields: StandardFields = Field(default_factory=StandardFields)
 
     @field_validator("title", "description", "requirements")
     @classmethod
@@ -38,6 +40,7 @@ class JobUpdate(BaseModel):
     description: str | None = Field(default=None, min_length=1)
     requirements: str | None = Field(default=None, min_length=1)
     form_fields: list[FormField] | None = None
+    standard_fields: StandardFields | None = None
 
     @field_validator("title", "description", "requirements")
     @classmethod
@@ -79,6 +82,21 @@ class FormWarningItem(BaseModel):
     message: str
 
 
+class GuardrailViolationItem(BaseModel):
+    # A form field id, or "requirements" / "description".
+    target: str
+    category: str
+    message: str
+    suggestion: str
+
+
+class JobCheckResponse(BaseModel):
+    """What publishing this job would warn about (never blocks) and block (guardrail)."""
+
+    form_warnings: list[FormWarningItem]
+    guardrail_errors: list[GuardrailViolationItem]
+
+
 class ConditionKnockoutCount(BaseModel):
     """Applicants a must condition ever stopped, and how many were moved forward after."""
 
@@ -94,6 +112,7 @@ class JobResponse(BaseModel):
     description: str
     requirements: str
     form_fields: list[FormField]
+    standard_fields: StandardFields
     company_slug: str
     public_slug: str
     public_url: str
@@ -119,6 +138,7 @@ class PublicJobResponse(BaseModel):
     description: str
     requirements: str
     form_fields: list[FormField]
+    standard_fields: StandardFields
     before_you_apply: list[str]
     company_slug: str
     status: JobStatus

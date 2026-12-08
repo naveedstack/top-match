@@ -1,896 +1,732 @@
 "use client";
 
-import type { ReactNode } from "react";
+import {
+  closestCenter,
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import {
+  SortableContext,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import { useId, useState, type ReactNode } from "react";
 
-import { ConditionBuilder } from "@/components/forms/condition-builder";
-import {
-  FieldNotices,
-  inputClass,
-  numberOrNull,
-  ReasonInput,
-  smallInputClass,
-  Switch,
-  WeightInput,
-} from "@/components/forms/form-builder-controls";
+import { FieldEditor, StandardFieldEditor, USAGE_TAG_CLASS } from "@/components/forms/field-editor";
+import { FieldNotices, inputClass, IssueNote } from "@/components/forms/form-builder-controls";
 import { Icon } from "@/components/icon";
+import { InfoTip, TipExample, TipTitle } from "@/components/ui/info-tip";
 import { cn } from "@/lib/cn";
-import { isConditionField, type ConditionField } from "@/lib/condition-presets";
 import {
-  FILE_ACCEPT_LABEL,
-  FORM_FIELD_TYPES,
+  CONDITION_PRESETS,
+  FIELD_KINDS,
+  PRESET_ORDER,
+  USAGE_TAG,
+  describeRule,
+  fieldIcon,
+  finalizeFields,
+  isConditionField,
+  kindLabel,
+  kindOf,
+  newConditionField,
+  newField,
+  settleField,
+  usageOf,
+  withKind,
+  type BuiltInPreset,
+  type FieldKind,
+  type FieldUsage,
+} from "@/lib/condition-presets";
+import { fromLayout, itemId, layoutItems, moveItem, type LayoutItem } from "@/lib/form-layout";
+import { fieldIssue, type FieldIssue } from "@/lib/form-validation";
+import {
   MAX_CONDITIONS,
   MAX_FILE_FIELDS,
   MAX_FORM_FIELDS,
-  newFormField,
-  newYesNoKnockout,
-  type ChoiceFormField,
-  type FileAccept,
+  standardLabel,
   type FormField,
-  type FormFieldType,
   type FormWarning,
   type GuardrailError,
-  type NumberFormField,
+  type StandardField,
+  type StandardFieldConfig,
+  type StandardFields,
 } from "@/types/forms";
 
-const FILE_ACCEPTS: FileAccept[] = ["pdf", "docx", "png", "jpeg"];
-
-const TYPE_BADGE: Record<FormFieldType, string> = {
-  text: "Text field",
-  number: "Number field",
-  dropdown: "Dropdown field",
-  radio: "Single choice",
-  checkboxes: "Multiple choice",
-  file: "File upload (extra)",
+/** The form as it would look with the open editor's unsaved changes, for the live preview. */
+export type BuilderDraft = {
+  highlightId: string;
+  fields: FormField[];
+  standard: StandardFields;
 };
 
-const LOCKED_ROWS = [
-  {
-    icon: "mail",
-    title: "Email address",
-    detail: "Unique identifier, prevents duplicate submissions. Always required.",
-    chip: "Always included · Locked",
-    scored: false,
-  },
-  {
-    icon: "picture_as_pdf",
-    title: "Resume PDF (max 5 MB)",
-    detail: "The ONLY file parsed and sent to AI evaluation rubric. Always required.",
-    chip: "Always included · Scored by AI",
-    scored: true,
-  },
-  {
-    icon: "verified_user",
-    title: "Consent checkbox",
-    detail: "Mandatory privacy and AI screening transparency statement. Always required.",
-    chip: "Always included · Legal",
-    scored: false,
-  },
-] as const;
+type OpenEditor =
+  | { mode: "new"; field: FormField; fromTemplate: boolean }
+  | { mode: "field"; id: string; field: FormField }
+  | { mode: "standard"; key: StandardField; config: StandardFieldConfig };
 
 type FormBuilderWorkspaceProps = {
   fields: FormField[];
   onChange: (fields: FormField[]) => void;
+  standard: StandardFields;
+  onStandardChange: (standard: StandardFields) => void;
   disabled?: boolean;
-  error?: string;
-  // Warnings from the last save (age proxies, salary history). They never block saving.
+  // Problems that block saving; null fieldId = a form-wide limit.
+  issues?: FieldIssue[];
+  // Warnings from the last save or check (age proxies, salary history). They never block.
   warnings?: FormWarning[];
-  // Guardrail errors from the last save attempt, keyed by field id.
+  // Guardrail errors from the last save or check, keyed by field id, "email" or "resume".
   blocked?: GuardrailError[];
+  // Called with the unsaved draft while a field editor is open, and null once it closes.
+  onDraftChange?: (draft: BuilderDraft | null) => void;
 };
 
-/** Keep knockout and scoring config in step with the field's options. */
-function withOptions(field: ChoiceFormField, options: string[]): ChoiceFormField {
-  const next: ChoiceFormField = { ...field, options };
-  if (field.knockout) {
-    next.knockout = {
-      ...field.knockout,
-      allowed_values: field.knockout.allowed_values.filter((value) => options.includes(value)),
-    };
-  }
-  if (field.scoring) {
-    next.scoring = {
-      ...field.scoring,
-      option_scores: Object.fromEntries(
-        Object.entries(field.scoring.option_scores).filter(([option]) => options.includes(option)),
-      ),
-    };
-  }
-  return next;
-}
+const STANDARD_DETAIL: Record<StandardField, { icon: string; detail: string }> = {
+  email: { icon: "mail", detail: "Email · identifies the application" },
+  resume: { icon: "picture_as_pdf", detail: "PDF only, max 5 MB · the file the AI scores" },
+};
+
+/** Marks the open field editor, so a page can scroll to it when the recruiter tries to move on. */
+export const OPEN_EDITOR_SELECTOR = "[data-open-editor]";
 
 export function FormBuilderWorkspace({
   fields,
   onChange,
+  standard,
+  onStandardChange,
   disabled = false,
-  error,
+  issues = [],
   warnings = [],
   blocked = [],
+  onDraftChange,
 }: FormBuilderWorkspaceProps) {
-  // Conditions come first on the apply form; questions follow in their own order.
-  const conditions = fields.filter(isConditionField);
-  const questions = fields.filter((field) => !isConditionField(field));
-  const fileCount = questions.filter((field) => field.type === "file").length;
-  const atFieldCap = questions.length >= MAX_FORM_FIELDS;
+  const [open, setOpenState] = useState<OpenEditor | null>(null);
+  const [editorIssue, setEditorIssue] = useState("");
+  const dndId = useId();
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
-  function setQuestions(next: FormField[]) {
-    onChange([...conditions, ...next]);
+  const items = layoutItems(fields, standard);
+  const resumeIndex = items.findIndex((item) => item.kind === "standard" && item.key === "resume");
+  const issueById = Object.fromEntries(
+    issues.filter((item) => item.fieldId).map((item) => [item.fieldId as string, item.message]),
+  );
+  const formIssues = issues.filter((item) => !item.fieldId);
+  const conditionCount = fields.filter(isConditionField).length;
+  const plainCount = fields.length - conditionCount;
+  const locked = disabled || open !== null;
+
+  function setOpen(next: OpenEditor | null) {
+    setOpenState(next);
+    setEditorIssue("");
+    onDraftChange?.(next ? draftFor(next) : null);
+    if (next && next.mode !== "new") {
+      focusOpenEditor();
+    }
   }
 
-  function setConditions(next: ConditionField[]) {
-    onChange([...next, ...questions]);
+  function draftFor(next: OpenEditor): BuilderDraft {
+    if (next.mode === "new") {
+      return { highlightId: next.field.id, fields: [...fields, next.field], standard };
+    }
+    if (next.mode === "field") {
+      return {
+        highlightId: next.id,
+        fields: fields.map((item) => (item.id === next.id ? next.field : item)),
+        standard,
+      };
+    }
+    return { highlightId: next.key, fields, standard: { ...standard, [next.key]: next.config } };
   }
 
-  function updateField(id: string, next: FormField) {
-    setQuestions(questions.map((field) => (field.id === id ? next : field)));
+  /** Why each usage is unavailable for `field` because a limit is reached. */
+  function limitsFor(selfId: string | null): Partial<Record<FieldUsage, string>> {
+    const others = fields.filter((item) => item.id !== selfId);
+    const conditions = others.filter(isConditionField).length;
+    const plain = others.length - conditions;
+    const limits: Partial<Record<FieldUsage, string>> = {};
+    if (conditions >= MAX_CONDITIONS) {
+      const full = `You've reached ${MAX_CONDITIONS} knock-out and points questions.`;
+      limits.knockout = full;
+      limits.points = full;
+    }
+    if (plain >= MAX_FORM_FIELDS) {
+      limits.collect = `You've reached ${MAX_FORM_FIELDS} collected fields.`;
+    }
+    return limits;
   }
 
-  function addField(type: FormFieldType) {
-    if (disabled || atFieldCap) {
+  function fileLimitReached(selfId: string | null): boolean {
+    return fields.filter((item) => item.type === "file" && item.id !== selfId).length >= MAX_FILE_FIELDS;
+  }
+
+  /** The first problem with the field being saved, or "". */
+  function checkField(field: FormField, selfId: string | null): string {
+    const limit = limitsFor(selfId)[usageOf(field)];
+    if (limit) {
+      return `${limit} Choose another way to use this answer, or remove one first.`;
+    }
+    if (field.type === "file" && fileLimitReached(selfId)) {
+      return `A form can have at most ${MAX_FILE_FIELDS} file uploads.`;
+    }
+    return fieldIssue(finalizeFields([settleField(field)])[0]);
+  }
+
+  function setItems(next: LayoutItem[]) {
+    const layout = fromLayout(next, standard);
+    onChange(layout.fields);
+    onStandardChange(layout.standard);
+  }
+
+  function onDragEnd(event: DragEndEvent) {
+    const { active, over } = event;
+    if (!over || active.id === over.id) {
       return;
     }
-    if (type === "file" && fileCount >= MAX_FILE_FIELDS) {
-      return;
-    }
-    setQuestions([...questions, newFormField(type)]);
+    const from = items.findIndex((item) => itemId(item) === active.id);
+    const to = items.findIndex((item) => itemId(item) === over.id);
+    setItems(moveItem(items, from, to));
   }
 
-  function addYesNoKnockout() {
-    if (disabled || atFieldCap) {
+  function save() {
+    if (!open) {
       return;
     }
-    setQuestions([...questions, newYesNoKnockout()]);
+    if (open.mode === "standard") {
+      onStandardChange({ ...standard, [open.key]: open.config });
+      setOpen(null);
+      return;
+    }
+    const message = checkField(open.field, open.mode === "field" ? open.id : null);
+    if (message) {
+      setEditorIssue(message);
+      return;
+    }
+    const settled = settleField(open.field);
+    if (open.mode === "new") {
+      onChange([...fields, settled]);
+      setOpen(null);
+      scrollToRow(settled.id);
+      return;
+    }
+    onChange(fields.map((item) => (item.id === open.id ? settled : item)));
+    setOpen(null);
   }
 
-  function moveField(index: number, direction: -1 | 1) {
-    const target = index + direction;
-    if (target < 0 || target >= questions.length) {
-      return;
-    }
-    const next = [...questions];
-    const [item] = next.splice(index, 1);
-    next.splice(target, 0, item);
-    setQuestions(next);
+  function updateOpen(next: OpenEditor) {
+    setOpenState(next);
+    setEditorIssue("");
+    onDraftChange?.(draftFor(next));
   }
 
   return (
-    <div className="flex min-w-0 max-w-full flex-col gap-6">
+    <section aria-labelledby="form-heading" className="flex min-w-0 max-w-full flex-col gap-4">
       <div>
-        <h1 className="text-headline-lg font-bold tracking-tight text-on-surface">Application form</h1>
-        <p className="mt-1 text-body-md text-on-surface-variant">
-          Email, resume, and consent are always included. Add extra questions if this role needs them.
-        </p>
-        <div className="mt-3.5 flex items-start gap-2.5 rounded-lg border border-secondary-fixed bg-surface-container-low p-3 text-label-md text-on-secondary-container">
-          <Icon className="mt-0.5 shrink-0 text-[18px] text-secondary" name="info" />
-          <p>
-            <span className="font-semibold text-secondary">Builder Constraints: </span>
-            Up to {MAX_CONDITIONS} job conditions and {MAX_FORM_FIELDS} custom questions (max{" "}
-            {MAX_FILE_FIELDS} file uploads). Custom answers
-            are stored for recruiters and are{" "}
-            <strong className="font-semibold text-on-surface">NOT</strong> sent to AI scoring.
-            Knockouts and answer weights are checked in code before the resume is scored.
-          </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-headline-md font-bold text-on-surface" id="form-heading">
+            Application form
+          </h2>
+          <InfoTip label="the application form">
+            <TipTitle>Everything candidates fill in, in this order</TipTitle>
+            Add a question, choose how its answer is used, then drag the{" "}
+            <Icon className="align-middle text-[14px]" name="drag_indicator" /> handle to reorder.
+            Email and resume are always required, but you can move and reword them.
+            <span className="mt-2 block">
+              Order is only what candidates see. Knock-out questions are always checked before the
+              resume is scored, wherever they sit.
+            </span>
+            <TipExample>e.g. Work authorization (Knocks out) · Email · Resume · Portfolio link</TipExample>
+          </InfoTip>
         </div>
+        <p className="mt-0.5 flex flex-wrap gap-x-3 text-body-sm text-on-surface-variant">
+          <span>
+            {conditionCount} of {MAX_CONDITIONS} knock-out / points
+          </span>
+          <span>
+            {plainCount} of {MAX_FORM_FIELDS} collected
+          </span>
+        </p>
       </div>
 
-      {error ? <p className="text-body-sm text-error">{error}</p> : null}
-
-      <section className="overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest shadow-sm">
-        <div className="flex items-center justify-between border-b border-outline-variant bg-surface-container-low px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Icon className="text-[18px] text-on-surface-variant" name="lock" />
-            <span className="text-label-sm font-bold tracking-wider text-on-surface uppercase">
-              Always Included (Mandatory)
-            </span>
-          </div>
-          <span className="text-label-sm text-on-surface-variant">3 non-configurable system fields</span>
-        </div>
-        <div className="space-y-2.5 p-4">
-          <p className="mb-2 text-body-sm text-on-surface-variant">
-            These 3 fields are non-removable, non-reorderable, and satisfy institutional compliance.
-          </p>
-          {LOCKED_ROWS.map((row) => (
-            <div
-              className="flex flex-col gap-3 rounded-lg border border-outline-variant bg-surface-bright p-3 sm:flex-row sm:items-center sm:justify-between"
-              key={row.title}
-            >
-              <div className="flex items-center gap-3">
-                <div className="flex size-8 items-center justify-center rounded-md bg-surface-container text-secondary">
-                  <Icon className="text-[18px]" name={row.icon} />
-                </div>
-                <div>
-                  <p className="flex items-center gap-2 text-headline-sm font-semibold text-on-surface">
-                    {row.title}
-                    <span className="text-body-sm text-error">*</span>
-                  </p>
-                  <p className="text-body-sm text-on-surface-variant">{row.detail}</p>
-                </div>
-              </div>
-              <span
-                className={cn(
-                  "shrink-0 rounded px-2.5 py-1 text-label-sm font-medium",
-                  row.scored
-                    ? "flex items-center gap-1 border border-secondary-container bg-secondary-fixed text-on-secondary-fixed-variant"
-                    : "border border-outline-variant bg-surface-container text-on-secondary-container",
-                )}
-              >
-                {row.scored ? <span className="size-1.5 rounded-full bg-secondary" /> : null}
-                {row.chip}
-              </span>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      <ConditionBuilder
-        blocked={blocked}
-        conditions={conditions}
-        disabled={disabled}
-        onChange={setConditions}
-        warnings={warnings}
-      />
-
-      <section className="flex flex-col gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h2 className="text-headline-md font-bold text-on-surface">Custom questions</h2>
-            <span className="rounded-full border border-secondary-fixed bg-surface-container px-2 py-0.5 text-label-sm font-semibold text-secondary">
-              {questions.length} of {MAX_FORM_FIELDS} questions used ({fileCount} of {MAX_FILE_FIELDS}{" "}
-              uploads)
-            </span>
-          </div>
-          <p className="mt-0.5 text-body-sm text-on-surface-variant">
-            Stored in candidate dossier for recruiter review. Not evaluated by AI scoring.
-          </p>
-        </div>
-
-        <div className="flex flex-col gap-4">
-          {questions.map((field, index) => (
-            <WorkspaceFieldCard
-              blocked={blocked.filter((item) => item.target === field.id)}
-              disabled={disabled}
-              field={field}
-              fileIndex={
-                field.type === "file"
-                  ? questions.slice(0, index + 1).filter((item) => item.type === "file").length
-                  : 0
-              }
-              index={index}
-              key={field.id}
-              onChange={(next) => updateField(field.id, next)}
-              onDelete={() => setQuestions(questions.filter((item) => item.id !== field.id))}
-              onDown={() => moveField(index, 1)}
-              onUp={() => moveField(index, -1)}
-              total={questions.length}
-              warnings={warnings.filter((warning) => warning.field_id === field.id)}
-            />
-          ))}
-        </div>
-      </section>
+      {formIssues.map((item) => (
+        <IssueNote key={item.message} message={item.message} />
+      ))}
 
       {!disabled ? (
-        <section className="rounded-xl border border-dashed border-outline-variant bg-surface-bright p-4">
-          <p className="mb-2.5 flex items-center gap-1.5 text-label-sm font-bold tracking-wider text-on-surface uppercase">
-            <Icon className="text-[16px] text-secondary" name="add_circle" />
-            Add another question
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {FORM_FIELD_TYPES.map((item) => {
-              const fileBlocked = item.type === "file" && fileCount >= MAX_FILE_FIELDS;
+        <Composer
+          busy={open !== null && open.mode !== "new"}
+          fileLimit={fileLimitReached(null)}
+          issue={open?.mode === "new" ? editorIssue : ""}
+          limits={open?.mode === "new" ? limitsFor(null) : {}}
+          onCancel={() => setOpen(null)}
+          onChange={(field, fromTemplate) => updateOpen({ mode: "new", field, fromTemplate })}
+          onSave={save}
+          open={open?.mode === "new" ? open : null}
+        />
+      ) : null}
+
+      <DndContext collisionDetection={closestCenter} id={dndId} onDragEnd={onDragEnd} sensors={sensors}>
+        <SortableContext items={items.map(itemId)} strategy={verticalListSortingStrategy}>
+          <ol aria-label="Form fields" className="flex flex-col gap-2">
+            {items.map((item, index) => {
+              const id = itemId(item);
+              const editing =
+                open !== null &&
+                ((open.mode === "field" && open.id === id) || (open.mode === "standard" && open.key === id));
+              const rowBlocked = blocked.filter((entry) => entry.target === id);
+              const rowWarnings = warnings.filter((entry) => entry.field_id === id);
+              if (item.kind === "standard") {
+                const config = open?.mode === "standard" && open.key === item.key ? open.config : null;
+                return (
+                  <SortableRow
+                    blocked={rowBlocked}
+                    canEdit={!disabled && open === null}
+                    detail={STANDARD_DETAIL[item.key].detail}
+                    dragDisabled={locked}
+                    editor={
+                      config ? (
+                        <StandardFieldEditor
+                          config={config}
+                          fieldKey={item.key}
+                          onChange={(next) => updateOpen({ mode: "standard", key: item.key, config: next })}
+                        />
+                      ) : null
+                    }
+                    editing={editing}
+                    icon={STANDARD_DETAIL[item.key].icon}
+                    id={id}
+                    key={id}
+                    label={standardLabel(standard, item.key)}
+                    onCancel={() => setOpen(null)}
+                    onEdit={() => setOpen({ mode: "standard", key: item.key, config: { ...standard[item.key] } })}
+                    onSave={save}
+                    tag={
+                      <span className="rounded border border-outline-variant bg-surface-container px-1.5 py-0.5 text-label-sm font-medium text-on-surface-variant">
+                        Always required
+                      </span>
+                    }
+                    warnings={[]}
+                  />
+                );
+              }
+              const field = item.field;
+              const usage = usageOf(field);
+              const draft = open?.mode === "field" && open.id === field.id ? open.field : null;
               return (
-                <button
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-1.5 text-label-md text-on-surface transition-all hover:border-secondary hover:bg-surface-container-low disabled:opacity-50"
-                  disabled={atFieldCap || fileBlocked}
-                  key={item.type}
-                  onClick={() => addField(item.type)}
-                  type="button"
-                >
-                  <Icon className="text-[17px] text-secondary" name={item.icon} />+ {item.label}
-                </button>
+                <SortableRow
+                  blocked={rowBlocked}
+                  canEdit={!disabled && open === null}
+                  detail={rowDetail(field)}
+                  dragDisabled={locked}
+                  editor={
+                    draft ? (
+                      <FieldEditor
+                        field={draft}
+                        limits={limitsFor(field.id)}
+                        onChange={(next) => updateOpen({ mode: "field", id: field.id, field: next })}
+                      />
+                    ) : null
+                  }
+                  editing={editing}
+                  editorIssue={editing ? editorIssue : ""}
+                  hint={
+                    usage === "knockout" && resumeIndex >= 0 && index > resumeIndex
+                      ? "Sits below the resume upload: people who fail it will have uploaded a resume for nothing. It's still checked before the resume is scored. Drag it higher to save them time."
+                      : undefined
+                  }
+                  icon={fieldIcon(field)}
+                  id={id}
+                  issue={issueById[field.id]}
+                  key={id}
+                  label={field.label.trim() || "Untitled question"}
+                  onCancel={() => setOpen(null)}
+                  onDelete={() => onChange(fields.filter((entry) => entry.id !== field.id))}
+                  onEdit={() => setOpen({ mode: "field", id: field.id, field })}
+                  onSave={save}
+                  tag={
+                    <span
+                      className={cn(
+                        "rounded border px-1.5 py-0.5 text-label-sm font-semibold",
+                        USAGE_TAG_CLASS[usage],
+                      )}
+                    >
+                      {USAGE_TAG[usage]}
+                    </span>
+                  }
+                  warnings={rowWarnings}
+                />
               );
             })}
-            <button
-              className="inline-flex items-center gap-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-1.5 text-label-md text-on-surface transition-all hover:border-secondary hover:bg-surface-container-low disabled:opacity-50"
-              disabled={atFieldCap}
-              onClick={addYesNoKnockout}
-              type="button"
-            >
-              <Icon className="text-[17px] text-secondary" name="filter_alt" />+ Yes/no knockout
-            </button>
-          </div>
-        </section>
-      ) : null}
+            <li className="flex items-center gap-3 rounded-lg border border-dashed border-outline-variant bg-surface-container-low px-3 py-2">
+              <Icon className="text-[18px] text-on-surface-variant" name="verified_user" />
+              <p className="text-body-sm text-on-surface-variant">
+                <span className="font-semibold text-on-surface">Consent checkbox</span> · always last
+                and required. Candidates agree to the privacy and AI screening notices.
+              </p>
+            </li>
+          </ol>
+        </SortableContext>
+      </DndContext>
+    </section>
+  );
+}
+
+function rowDetail(field: FormField): string {
+  const parts = [kindLabel(field)];
+  if (isConditionField(field) && usageOf(field) !== "collect") {
+    parts.push(
+      `${field.condition.importance === "must" ? "Passes" : "Points for"}: ${describeRule(field)}`,
+    );
+  } else {
+    parts.push(field.required ? "Required" : "Optional");
+  }
+  return parts.join(" · ");
+}
+
+/** Put the cursor in the first box of the editor that just opened. */
+function focusOpenEditor() {
+  window.requestAnimationFrame(() => {
+    document
+      .querySelector<HTMLInputElement>(`li${OPEN_EDITOR_SELECTOR} input[type=text]`)
+      ?.focus({ preventScroll: true });
+  });
+}
+
+function scrollToRow(id: string) {
+  window.requestAnimationFrame(() => {
+    document
+      .querySelector<HTMLElement>(`[data-field-id="${id}"]`)
+      ?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  });
+}
+
+function EditorActions({
+  onCancel,
+  onSave,
+  saveLabel,
+}: {
+  onCancel: () => void;
+  onSave: () => void;
+  saveLabel: string;
+}) {
+  return (
+    <div className="flex items-center justify-end gap-2 border-t border-surface-container pt-3">
+      <button
+        className="rounded-lg border border-outline-variant px-3 py-1.5 text-label-md text-on-surface hover:bg-surface-container-low"
+        onClick={onCancel}
+        type="button"
+      >
+        Cancel
+      </button>
+      <button
+        className="inline-flex items-center gap-1.5 rounded-lg bg-secondary px-3 py-1.5 text-label-md text-on-secondary hover:opacity-90"
+        onClick={onSave}
+        type="button"
+      >
+        <Icon className="text-[16px]" name="check" />
+        {saveLabel}
+      </button>
     </div>
   );
 }
 
-function WorkspaceFieldCard({
-  field,
-  index,
-  total,
-  fileIndex,
-  disabled,
+function Composer({
+  open,
+  busy,
+  issue,
+  limits,
+  fileLimit,
   onChange,
-  onDelete,
-  onUp,
-  onDown,
-  warnings,
-  blocked,
+  onCancel,
+  onSave,
 }: {
-  field: FormField;
-  index: number;
-  total: number;
-  fileIndex: number;
-  disabled: boolean;
-  onChange: (field: FormField) => void;
-  onDelete: () => void;
-  onUp: () => void;
-  onDown: () => void;
-  warnings: FormWarning[];
-  blocked: GuardrailError[];
+  open: Extract<OpenEditor, { mode: "new" }> | null;
+  // Another field is being edited.
+  busy: boolean;
+  issue: string;
+  limits: Partial<Record<FieldUsage, string>>;
+  fileLimit: boolean;
+  onChange: (field: FormField, fromTemplate: boolean) => void;
+  onCancel: () => void;
+  onSave: () => void;
 }) {
-  const isKnockout =
-    (field.type === "number" || field.type === "dropdown" || field.type === "radio") &&
-    Boolean(field.knockout);
-  return (
-    <article className="min-w-0 overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest p-4 shadow-sm transition-all hover:border-secondary">
-      <div className="flex items-center justify-between border-b border-surface-container-high pb-3">
-        <div className="flex items-center gap-2">
-          <span className="rounded border border-secondary-fixed bg-surface-container-low px-2 py-0.5 text-label-sm font-semibold tracking-wide text-secondary uppercase">
-            {TYPE_BADGE[field.type]}
-          </span>
-          {isKnockout ? (
-            <span className="rounded border border-status-knocked-out/30 bg-status-knocked-out-container px-2 py-0.5 text-label-sm font-semibold text-status-knocked-out uppercase">
-              Knockout
-            </span>
-          ) : null}
-          <span className="text-label-sm text-on-surface-variant">
-            Position {index + 1}
-            {field.type === "file" ? ` · ${fileIndex} of ${MAX_FILE_FIELDS} allowed uploads` : ""}
-          </span>
-        </div>
-        <div className="flex items-center gap-1">
-          <button
-            aria-label="Move up"
-            className="rounded p-1 text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface disabled:opacity-40"
-            disabled={disabled || index === 0}
-            onClick={onUp}
-            type="button"
-          >
-            <Icon className="text-[18px]" name="arrow_upward" />
-          </button>
-          <button
-            aria-label="Move down"
-            className="rounded p-1 text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface disabled:opacity-40"
-            disabled={disabled || index === total - 1}
-            onClick={onDown}
-            type="button"
-          >
-            <Icon className="text-[18px]" name="arrow_downward" />
-          </button>
-          <div className="mx-1 h-3 w-px bg-outline-variant" />
-          <button
-            aria-label="Delete question"
-            className="rounded p-1 text-on-surface-variant hover:bg-error-container/40 hover:text-error disabled:opacity-40"
-            disabled={disabled}
-            onClick={onDelete}
-            type="button"
-          >
-            <Icon className="text-[18px]" name="delete_outline" />
-          </button>
-        </div>
-      </div>
+  const [pending, setPending] = useState<BuiltInPreset | null>(null);
+  const [place, setPlace] = useState("");
+  const templateId = useId();
+  const kind = open ? kindOf(open.field) : "";
 
-      <div className="mt-3.5 grid min-w-0 grid-cols-1 gap-3.5 md:grid-cols-2">
-        <label className="block min-w-0">
-          <span className="mb-1 block text-label-sm font-semibold text-on-surface">Field Label</span>
-          <input
+  function chooseKind(value: FieldKind) {
+    setPending(null);
+    onChange(open ? withKind(open.field, value) : newField(value), false);
+  }
+
+  function chooseTemplate(preset: BuiltInPreset) {
+    if (CONDITION_PRESETS[preset].place) {
+      setPending(preset);
+      setPlace("");
+      return;
+    }
+    setPending(null);
+    onChange(newConditionField(preset), true);
+  }
+
+  function applyPlace() {
+    if (pending && place.trim()) {
+      onChange(newConditionField(pending, place), true);
+      setPending(null);
+    }
+  }
+
+  const pendingPlace = pending ? CONDITION_PRESETS[pending].place : undefined;
+
+  return (
+    <div
+      className={cn(
+        "flex flex-col gap-4 rounded-xl border bg-surface-bright p-4",
+        open ? "border-secondary shadow-sm" : "border-dashed border-outline-variant",
+        busy ? "opacity-60" : null,
+      )}
+      data-open-editor={open ? "" : undefined}
+    >
+      <div className="flex flex-wrap items-end gap-3">
+        <p className="flex w-full items-center gap-1.5 text-label-sm font-bold tracking-wider text-on-surface uppercase">
+          <Icon className="text-[16px] text-secondary" name="add_circle" />
+          Add a field
+        </p>
+        <label className="block min-w-40 flex-1">
+          <span className="mb-1 block text-label-sm font-semibold text-on-surface">Field type</span>
+          <select
             className={inputClass}
-            disabled={disabled}
-            onChange={(event) => onChange({ ...field, label: event.target.value })}
-            type="text"
-            value={field.label}
-          />
-        </label>
-        <label className="block min-w-0">
-          <span className="mb-1 block text-label-sm font-semibold text-on-surface">Help Text</span>
-          <input
-            className={inputClass}
-            disabled={disabled}
-            onChange={(event) => onChange({ ...field, help_text: event.target.value })}
-            type="text"
-            value={field.help_text ?? ""}
-          />
-        </label>
-      </div>
-
-      {field.type === "text" ? (
-        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-surface-container pt-3">
-          <div className="flex flex-wrap items-center gap-5">
-            <Switch
-              checked={field.required}
-              disabled={disabled}
-              label="Required field"
-              onChange={(required) => onChange({ ...field, required })}
-            />
-            <Switch
-              checked={field.multiline}
-              disabled={disabled}
-              label="Long text (textarea)"
-              onChange={(multiline) => onChange({ ...field, multiline })}
-            />
-          </div>
-          <label className="flex items-center gap-1.5 text-label-sm text-on-surface-variant">
-            Max characters:
-            <input
-              className="w-16 rounded border border-outline-variant px-1.5 py-0.5 text-center font-mono text-xs disabled:opacity-60"
-              disabled={disabled}
-              min={1}
-              onChange={(event) =>
-                onChange({ ...field, max_length: Number(event.target.value) || 1 })
-              }
-              type="number"
-              value={field.max_length}
-            />
-          </label>
-        </div>
-      ) : null}
-
-      {field.type === "number" ? (
-        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-surface-container pt-3">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="flex items-center gap-1.5 text-label-sm text-on-surface">
-              Min:
-              <input
-                className="w-14 rounded border border-outline-variant px-1.5 py-0.5 text-center font-mono text-xs disabled:opacity-60"
-                disabled={disabled}
-                onChange={(event) =>
-                  onChange({
-                    ...field,
-                    min: event.target.value === "" ? null : Number(event.target.value),
-                  })
-                }
-                type="number"
-                value={field.min ?? ""}
-              />
-            </label>
-            <label className="flex items-center gap-1.5 text-label-sm text-on-surface">
-              Max:
-              <input
-                className="w-14 rounded border border-outline-variant px-1.5 py-0.5 text-center font-mono text-xs disabled:opacity-60"
-                disabled={disabled}
-                onChange={(event) =>
-                  onChange({
-                    ...field,
-                    max: event.target.value === "" ? null : Number(event.target.value),
-                  })
-                }
-                type="number"
-                value={field.max ?? ""}
-              />
-            </label>
-            <label className="flex cursor-pointer items-center gap-1.5 text-label-sm text-on-surface">
-              <input
-                checked={field.integer_only}
-                className="size-3.5 rounded border-outline-variant"
-                disabled={disabled}
-                onChange={(event) => onChange({ ...field, integer_only: event.target.checked })}
-                type="checkbox"
-              />
-              Whole numbers only
-            </label>
-          </div>
-          <Switch
-            checked={field.required}
-            disabled={disabled || isKnockout}
-            label="Required field"
-            onChange={(required) => onChange({ ...field, required })}
-          />
-        </div>
-      ) : null}
-
-      {field.type === "dropdown" || field.type === "radio" || field.type === "checkboxes" ? (
-        <>
-          <div className="mt-3.5">
-            <p className="mb-1.5 text-label-sm font-semibold text-on-surface">
-              {field.type === "dropdown" ? "Dropdown Options" : "Options"}
-            </p>
-            <div className="space-y-1.5">
-              {field.options.map((option, optionIndex) => (
-                <div className="flex items-center gap-2" key={`${field.id}-${optionIndex}`}>
-                  <input
-                    className="flex-1 rounded border border-outline-variant bg-surface-bright px-2.5 py-1 text-body-sm text-on-surface outline-none focus:border-secondary disabled:opacity-60"
-                    disabled={disabled}
-                    onChange={(event) => {
-                      const next = [...field.options];
-                      next[optionIndex] = event.target.value;
-                      onChange(withOptions(field, next));
-                    }}
-                    type="text"
-                    value={option}
-                  />
-                  <button
-                    aria-label="Remove option"
-                    className="p-1 text-on-surface-variant hover:text-error disabled:opacity-40"
-                    disabled={disabled || field.options.length <= 2}
-                    onClick={() =>
-                      onChange(
-                        withOptions(
-                          field,
-                          field.options.filter((_, itemIndex) => itemIndex !== optionIndex),
-                        ),
-                      )
-                    }
-                    type="button"
-                  >
-                    <Icon className="text-[16px]" name="close" />
-                  </button>
-                </div>
-              ))}
-            </div>
-            <button
-              className="mt-2 inline-flex items-center gap-1.5 rounded border border-dashed border-outline-variant px-2.5 py-1 text-label-sm text-secondary hover:border-secondary hover:bg-surface-container-low disabled:opacity-40"
-              disabled={disabled || field.options.length >= 50}
-              onClick={() =>
-                onChange(withOptions(field, [...field.options, `Option ${field.options.length + 1}`]))
-              }
-              type="button"
-            >
-              <Icon className="text-[16px]" name="add" />
-              Add option
-            </button>
-          </div>
-          <div className="mt-3.5 flex items-center justify-between border-t border-surface-container pt-3">
-            <span className="text-body-sm text-on-surface-variant">
-              {field.type === "checkboxes"
-                ? "Candidates can select more than one option."
-                : "Candidates can select exactly one option from the menu."}
-            </span>
-            <Switch
-              checked={field.required}
-              disabled={disabled || isKnockout}
-              label="Required field"
-              onChange={(required) => onChange({ ...field, required })}
-            />
-          </div>
-        </>
-      ) : null}
-
-      {field.type === "number" ? (
-        <>
-          <NumberKnockoutEditor disabled={disabled} field={field} onChange={onChange} />
-          <NumberScoringEditor disabled={disabled} field={field} onChange={onChange} />
-        </>
-      ) : null}
-
-      {field.type === "dropdown" || field.type === "radio" ? (
-        <ChoiceKnockoutEditor disabled={disabled} field={field} onChange={onChange} />
-      ) : null}
-
-      {field.type === "dropdown" || field.type === "radio" || field.type === "checkboxes" ? (
-        <ChoiceScoringEditor disabled={disabled} field={field} onChange={onChange} />
-      ) : null}
-
-      <FieldNotices blocked={blocked} warnings={warnings} />
-
-      {field.type === "file" ? (
-        <>
-          <div className="mt-3.5">
-            <p className="mb-1.5 text-label-sm font-semibold text-on-surface">Allowed File Types</p>
-            <div className="flex flex-wrap items-center gap-2">
-              {FILE_ACCEPTS.map((item) => {
-                const checked = field.accept.includes(item);
-                return (
-                  <label
-                    className={cn(
-                      "inline-flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 text-label-sm",
-                      checked
-                        ? "border-secondary bg-secondary-fixed text-on-secondary-fixed-variant"
-                        : "border-outline-variant bg-surface-bright text-on-surface-variant",
-                    )}
-                    key={item}
-                  >
-                    <input
-                      checked={checked}
-                      className="size-3.5 rounded border-outline-variant"
-                      disabled={disabled}
-                      onChange={() => {
-                        const next = checked
-                          ? field.accept.filter((value) => value !== item)
-                          : [...field.accept, item];
-                        onChange({ ...field, accept: next.length > 0 ? next : [item] });
-                      }}
-                      type="checkbox"
-                    />
-                    {FILE_ACCEPT_LABEL[item]}
-                    {item === "jpeg" ? " (.jpg, .jpeg)" : ` (.${item})`}
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-surface-container pt-3">
-            <span className="rounded bg-surface-container px-2 py-0.5 text-label-sm text-on-secondary-container">
-              Max 5 MB · Stored in dossier only
-            </span>
-            <Switch
-              checked={field.required}
-              disabled={disabled}
-              label="Required field"
-              onChange={(required) => onChange({ ...field, required })}
-            />
-          </div>
-        </>
-      ) : null}
-    </article>
-  );
-}
-
-function ConfigSection({
-  title,
-  enabled,
-  disabled,
-  onToggle,
-  hint,
-  children,
-}: {
-  title: string;
-  enabled: boolean;
-  disabled: boolean;
-  onToggle: (enabled: boolean) => void;
-  hint: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="mt-3.5 border-t border-surface-container pt-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Switch checked={enabled} disabled={disabled} label={title} onChange={onToggle} />
-        <span className="text-body-sm text-on-surface-variant">{hint}</span>
-      </div>
-      {enabled ? <div className="mt-2.5 flex flex-col gap-2.5">{children}</div> : null}
-    </div>
-  );
-}
-
-function ChoiceKnockoutEditor({
-  field,
-  disabled,
-  onChange,
-}: {
-  field: ChoiceFormField;
-  disabled: boolean;
-  onChange: (field: FormField) => void;
-}) {
-  const knockout = field.knockout;
-  return (
-    <ConfigSection
-      disabled={disabled}
-      enabled={Boolean(knockout)}
-      hint="Checked in code. Failing applicants skip resume scoring."
-      onToggle={(enabled) =>
-        onChange(
-          enabled
-            ? { ...field, required: true, knockout: { reason: "", allowed_values: [field.options[0]] } }
-            : { ...field, knockout: null },
-        )
-      }
-      title="Knockout question"
-    >
-      {knockout ? (
-        <>
-          <div>
-            <p className="mb-1 text-label-sm font-semibold text-on-surface">Answers that pass</p>
-            <div className="flex flex-wrap gap-2">
-              {field.options.map((option) => {
-                const checked = knockout.allowed_values.includes(option);
-                return (
-                  <label
-                    className="inline-flex cursor-pointer items-center gap-1.5 text-label-sm text-on-surface"
-                    key={option}
-                  >
-                    <input
-                      checked={checked}
-                      className="size-3.5 rounded border-outline-variant"
-                      disabled={disabled}
-                      onChange={() =>
-                        onChange({
-                          ...field,
-                          knockout: {
-                            ...knockout,
-                            allowed_values: checked
-                              ? knockout.allowed_values.filter((value) => value !== option)
-                              : [...knockout.allowed_values, option],
-                          },
-                        })
-                      }
-                      type="checkbox"
-                    />
-                    {option}
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-          <ReasonInput
-            disabled={disabled}
-            onChange={(reason) => onChange({ ...field, knockout: { ...knockout, reason } })}
-            value={knockout.reason}
-          />
-        </>
-      ) : null}
-    </ConfigSection>
-  );
-}
-
-function NumberKnockoutEditor({
-  field,
-  disabled,
-  onChange,
-}: {
-  field: NumberFormField;
-  disabled: boolean;
-  onChange: (field: FormField) => void;
-}) {
-  const knockout = field.knockout;
-  return (
-    <ConfigSection
-      disabled={disabled}
-      enabled={Boolean(knockout)}
-      hint="Applicants below the minimum can still apply; they are knocked out."
-      onToggle={(enabled) =>
-        onChange(
-          enabled
-            ? { ...field, required: true, knockout: { reason: "", min: field.min ?? 0 } }
-            : { ...field, knockout: null },
-        )
-      }
-      title="Knockout question"
-    >
-      {knockout ? (
-        <>
-          <label className="flex items-center gap-1.5 text-label-sm text-on-surface">
-            Minimum to pass:
-            <input
-              className={smallInputClass}
-              disabled={disabled}
-              onChange={(event) =>
-                onChange({
-                  ...field,
-                  knockout: { ...knockout, min: numberOrNull(event.target.value) ?? 0 },
-                })
-              }
-              type="number"
-              value={knockout.min ?? ""}
-            />
-          </label>
-          <ReasonInput
-            disabled={disabled}
-            onChange={(reason) => onChange({ ...field, knockout: { ...knockout, reason } })}
-            value={knockout.reason}
-          />
-        </>
-      ) : null}
-    </ConfigSection>
-  );
-}
-
-function ChoiceScoringEditor({
-  field,
-  disabled,
-  onChange,
-}: {
-  field: ChoiceFormField;
-  disabled: boolean;
-  onChange: (field: FormField) => void;
-}) {
-  const scoring = field.scoring;
-  return (
-    <ConfigSection
-      disabled={disabled}
-      enabled={Boolean(scoring)}
-      hint="Adds to the answers score. Never sent to the model."
-      onToggle={(enabled) =>
-        onChange(
-          enabled
-            ? { ...field, scoring: { weight: 1, option_scores: {} } }
-            : { ...field, scoring: null },
-        )
-      }
-      title="Score this answer"
-    >
-      {scoring ? (
-        <>
-          <WeightInput
-            disabled={disabled}
-            onChange={(weight) => onChange({ ...field, scoring: { ...scoring, weight } })}
-            weight={scoring.weight}
-          />
-          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-            {field.options.map((option) => (
-              <label
-                className="flex items-center justify-between gap-2 text-label-sm text-on-surface"
-                key={option}
-              >
-                <span className="truncate">{option}</span>
-                <input
-                  className={smallInputClass}
-                  disabled={disabled}
-                  max={1}
-                  min={0}
-                  onChange={(event) => {
-                    const value = numberOrNull(event.target.value);
-                    const optionScores = { ...scoring.option_scores };
-                    if (value === null) {
-                      delete optionScores[option];
-                    } else {
-                      optionScores[option] = Math.min(1, Math.max(0, value));
-                    }
-                    onChange({ ...field, scoring: { ...scoring, option_scores: optionScores } });
-                  }}
-                  placeholder="0"
-                  step={0.25}
-                  type="number"
-                  value={scoring.option_scores[option] ?? ""}
-                />
-              </label>
+            disabled={busy}
+            onChange={(event) => chooseKind(event.target.value as FieldKind)}
+            value={kind}
+          >
+            <option disabled value="">
+              Choose a type…
+            </option>
+            {FIELD_KINDS.map((item) => (
+              <option disabled={item.kind === "file" && fileLimit} key={item.kind} value={item.kind}>
+                {item.label}
+                {item.kind === "file" && fileLimit ? ` (max ${MAX_FILE_FIELDS})` : ""}
+              </option>
             ))}
-          </div>
-          <p className="text-body-sm text-on-surface-variant">
-            Points per option, from 0 to 1.
-            {field.type === "checkboxes" ? " Selected options add up, capped at 1." : null}
-          </p>
+          </select>
+        </label>
+        <span className="pb-2 text-label-sm text-on-surface-variant">or</span>
+        <div className="block min-w-40 flex-1">
+          <span className="mb-1 flex items-center gap-1 text-label-sm font-semibold text-on-surface">
+            <label htmlFor={templateId}>Use a template</label>
+            <InfoTip label="templates">
+              Common screening questions with the wording, options and passing answers filled in.
+              Everything stays editable before you add it.
+            </InfoTip>
+          </span>
+          <select
+            className={inputClass}
+            id={templateId}
+            disabled={busy}
+            onChange={(event) => chooseTemplate(event.target.value as BuiltInPreset)}
+            value={pending ?? (open?.fromTemplate && isConditionField(open.field) ? open.field.condition.preset : "")}
+          >
+            <option disabled value="">
+              Choose a template…
+            </option>
+            {PRESET_ORDER.map((preset) => (
+              <option key={preset} value={preset}>
+                {CONDITION_PRESETS[preset].title}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {pending && pendingPlace ? (
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="block min-w-0 flex-1">
+            <span className="mb-1 block text-label-sm font-semibold text-on-surface">
+              {pendingPlace} for {CONDITION_PRESETS[pending].title.toLowerCase()}
+            </span>
+            <input
+              autoFocus
+              className={inputClass}
+              onChange={(event) => setPlace(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  applyPlace();
+                }
+              }}
+              placeholder={pendingPlace === "Country" ? "e.g. Pakistan" : "e.g. Lahore"}
+              type="text"
+              value={place}
+            />
+          </label>
+          <button
+            className="rounded-lg bg-secondary px-3 py-1.5 text-label-md text-on-secondary disabled:opacity-50"
+            disabled={!place.trim()}
+            onClick={applyPlace}
+            type="button"
+          >
+            Use template
+          </button>
+          <button
+            className="rounded-lg border border-outline-variant px-3 py-1.5 text-label-md text-on-surface"
+            onClick={() => setPending(null)}
+            type="button"
+          >
+            Cancel
+          </button>
+        </div>
+      ) : null}
+
+      {open && !pending ? (
+        <>
+          <FieldEditor
+            field={open.field}
+            fromTemplate={open.fromTemplate}
+            limits={limits}
+            onChange={(field) => onChange(field, open.fromTemplate)}
+          />
+          <IssueNote message={issue} />
+          <EditorActions onCancel={onCancel} onSave={onSave} saveLabel="Add field" />
         </>
       ) : null}
-    </ConfigSection>
+    </div>
   );
 }
 
-function NumberScoringEditor({
-  field,
-  disabled,
-  onChange,
+function SortableRow({
+  id,
+  icon,
+  label,
+  detail,
+  tag,
+  hint,
+  issue,
+  blocked,
+  warnings,
+  editing,
+  editor,
+  editorIssue = "",
+  canEdit,
+  dragDisabled,
+  onEdit,
+  onDelete,
+  onSave,
+  onCancel,
 }: {
-  field: NumberFormField;
-  disabled: boolean;
-  onChange: (field: FormField) => void;
+  id: string;
+  icon: string;
+  label: string;
+  detail: string;
+  tag: ReactNode;
+  hint?: string;
+  issue?: string;
+  blocked: GuardrailError[];
+  warnings: FormWarning[];
+  editing: boolean;
+  editor: ReactNode;
+  editorIssue?: string;
+  canEdit: boolean;
+  dragDisabled: boolean;
+  onEdit: () => void;
+  onDelete?: () => void;
+  onSave: () => void;
+  onCancel: () => void;
 }) {
-  const scoring = field.scoring;
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } =
+    useSortable({ id, disabled: dragDisabled });
+  const hasProblem = Boolean(issue) || blocked.length > 0;
   return (
-    <ConfigSection
-      disabled={disabled}
-      enabled={Boolean(scoring)}
-      hint="Adds to the answers score. Never sent to the model."
-      onToggle={(enabled) =>
-        onChange(
-          enabled ? { ...field, scoring: { weight: 1, target: 1 } } : { ...field, scoring: null },
-        )
-      }
-      title="Score this answer"
+    <li
+      className={cn(
+        "min-w-0 rounded-lg border bg-surface-container-lowest transition-shadow",
+        editing ? "border-secondary shadow-md" : hasProblem ? "border-error" : "border-outline-variant",
+        isDragging ? "relative z-10 shadow-lg" : null,
+      )}
+      data-field-id={id}
+      data-open-editor={editing ? "" : undefined}
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
     >
-      {scoring ? (
-        <div className="flex flex-wrap items-center gap-4">
-          <WeightInput
-            disabled={disabled}
-            onChange={(weight) => onChange({ ...field, scoring: { ...scoring, weight } })}
-            weight={scoring.weight}
-          />
-          <label className="flex items-center gap-1.5 text-label-sm text-on-surface">
-            Full points at:
-            <input
-              className={smallInputClass}
-              disabled={disabled}
-              min={0}
-              onChange={(event) =>
-                onChange({
-                  ...field,
-                  scoring: { ...scoring, target: numberOrNull(event.target.value) ?? 0 },
-                })
-              }
-              type="number"
-              value={scoring.target}
-            />
-          </label>
+      <div className="flex items-center gap-2 p-2.5">
+        <button
+          aria-label={`Reorder ${label}`}
+          className={cn(
+            "flex shrink-0 touch-none items-center rounded p-1 text-on-surface-variant",
+            dragDisabled ? "cursor-not-allowed opacity-30" : "cursor-grab hover:bg-surface-container-low active:cursor-grabbing",
+          )}
+          disabled={dragDisabled}
+          ref={setActivatorNodeRef}
+          type="button"
+          {...attributes}
+          {...listeners}
+        >
+          <Icon className="text-[20px]" name="drag_indicator" />
+        </button>
+        <div className="flex size-8 shrink-0 items-center justify-center rounded-md bg-surface-container text-secondary">
+          <Icon className="text-[18px]" name={icon} />
         </div>
-      ) : null}
-    </ConfigSection>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-label-lg font-semibold text-on-surface">{label}</p>
+          <p className="truncate text-body-sm text-on-surface-variant">{detail}</p>
+        </div>
+        <div className="hidden shrink-0 sm:block">{tag}</div>
+        {!editing ? (
+          <div className="flex shrink-0 items-center">
+            <button
+              aria-label={`Edit ${label}`}
+              className="rounded p-1 text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface disabled:opacity-30"
+              disabled={!canEdit}
+              onClick={onEdit}
+              type="button"
+            >
+              <Icon className="text-[18px]" name="edit" />
+            </button>
+            {onDelete ? (
+              <button
+                aria-label={`Delete ${label}`}
+                className="rounded p-1 text-on-surface-variant hover:bg-error-container/40 hover:text-error disabled:opacity-30"
+                disabled={!canEdit}
+                onClick={onDelete}
+                type="button"
+              >
+                <Icon className="text-[18px]" name="delete_outline" />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      {editing ? (
+        <div className="flex flex-col gap-3 border-t border-surface-container p-4">
+          {editor}
+          <IssueNote message={editorIssue} />
+          <EditorActions onCancel={onCancel} onSave={onSave} saveLabel="Done" />
+        </div>
+      ) : (
+        <>
+          {hint ? (
+            <p className="mx-2.5 mb-2.5 flex items-start gap-1.5 rounded-md bg-status-knocked-out-container px-2.5 py-1.5 text-body-sm text-status-knocked-out">
+              <Icon className="mt-0.5 shrink-0 text-[15px]" name="info" />
+              {hint}
+            </p>
+          ) : null}
+          {hasProblem || warnings.length > 0 ? (
+            <div className="px-2.5 pb-2.5 [&>*:first-child]:mt-0">
+              <IssueNote message={issue} />
+              <FieldNotices blocked={blocked} warnings={warnings} />
+            </div>
+          ) : null}
+        </>
+      )}
+    </li>
   );
 }

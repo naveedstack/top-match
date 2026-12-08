@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { BeforeYouApply } from "@/components/apply/before-you-apply";
 import { FormFieldInput } from "@/components/forms/form-field-input";
@@ -8,7 +8,16 @@ import { Icon } from "@/components/icon";
 import { RichTextContent } from "@/components/ui/rich-text-content";
 import { cn } from "@/lib/cn";
 import { beforeYouApply } from "@/lib/condition-presets";
-import type { FormField } from "@/types/forms";
+import { itemId, layoutItems } from "@/lib/form-layout";
+import {
+  DEFAULT_STANDARD_FIELDS,
+  standardHelp,
+  standardLabel,
+  type FormField,
+  type StandardFields,
+} from "@/types/forms";
+
+export type PreviewTab = "detail" | "application";
 
 type FormCandidatePreviewProps = {
   title: string;
@@ -17,6 +26,12 @@ type FormCandidatePreviewProps = {
   requirements: string;
   screeningDisclaimer?: string;
   fields: FormField[];
+  standard?: StandardFields;
+  // The field being edited in the builder: outlined and scrolled into view.
+  highlightId?: string | null;
+  // Controlled tab, so the preview can follow the step being edited.
+  tab?: PreviewTab;
+  onTabChange?: (tab: PreviewTab) => void;
 };
 
 const DEFAULT_DISCLAIMER =
@@ -36,19 +51,31 @@ export function FormCandidatePreview({
   requirements,
   screeningDisclaimer = DEFAULT_DISCLAIMER,
   fields,
+  standard = DEFAULT_STANDARD_FIELDS,
+  highlightId = null,
+  tab: controlledTab,
+  onTabChange,
 }: FormCandidatePreviewProps) {
   const lines = requirementLines(requirements);
   const heading = title.trim() || "Job title";
-  const [tab, setTab] = useState<"detail" | "application">("detail");
+  const [ownTab, setOwnTab] = useState<PreviewTab>("detail");
+  const tab = controlledTab ?? ownTab;
+  const setTab = (next: PreviewTab) => {
+    setOwnTab(next);
+    onTabChange?.(next);
+  };
+  const items = layoutItems(fields, standard);
 
   return (
     <div className="flex min-h-full min-w-0 max-w-full flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest shadow-md">
       <div className="flex shrink-0 items-center justify-between border-b border-outline-variant bg-surface-container-low px-4 py-3">
         <div className="flex items-center gap-2">
           <span className="size-2 rounded-full bg-emerald-500" />
-          <span className="text-headline-sm font-semibold text-on-surface">Candidate preview</span>
+          <span className="text-headline-sm font-semibold text-on-surface">
+            What candidates will see
+          </span>
           <span className="rounded bg-surface-container px-2 py-0.5 text-label-sm font-medium text-secondary">
-            Live preview
+            Updates as you type
           </span>
         </div>
       </div>
@@ -114,7 +141,7 @@ export function FormCandidatePreview({
             {lines.length > 0 ? (
               <div className="space-y-2 rounded-lg border border-outline-variant bg-surface-bright p-3">
                 <span className="block text-label-sm font-bold tracking-wider text-on-surface-variant uppercase">
-                  Key Technical Requirements
+                  Requirements
                 </span>
                 <ul className="space-y-1.5 text-body-sm text-on-surface">
                   {lines.map((line) => (
@@ -136,43 +163,50 @@ export function FormCandidatePreview({
             Transparency & Algorithmic Notice
           </div>
           <p className="text-xs leading-relaxed text-on-surface-variant">
-            {screeningDisclaimer} Custom answers are stored for recruiter review. Only the resume PDF
-            is scored.
+            {screeningDisclaimer} Extra answers are stored for recruiter review. The resume is
+            scored against the requirements.
           </p>
         </div>
 
         <div className="space-y-3 pt-1">
-          <label className="block">
-            <span className="mb-1 block text-label-sm font-semibold text-on-surface">
-              Email address <span className="text-error">*</span>
-            </span>
-            <input
-              className="w-full cursor-not-allowed rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-1.5 text-body-sm text-on-surface placeholder:text-outline"
-              disabled
-              placeholder="e.g. alex.chen@example.com"
-              type="email"
-            />
-          </label>
-
-          <div>
-            <p className="mb-1 text-label-sm font-semibold text-on-surface">
-              Resume PDF <span className="text-error">*</span>
-            </p>
-            <div className="rounded-lg border-2 border-dashed border-outline-variant bg-surface-bright p-3 text-center">
-              <Icon className="mx-auto mb-1 block text-[22px] text-secondary" name="cloud_upload" />
-              <span className="block text-label-sm font-medium text-on-surface">
-                Drag & drop resume (PDF only, max 5 MB) *
-              </span>
-              <span className="mt-0.5 block text-[11px] text-on-surface-variant">
-                Scored by AI rubric
-              </span>
-            </div>
-          </div>
-
-          {fields.map((field) => (
-            <div className="min-w-0" key={field.id}>
-              <FormFieldInput disabled field={field} onChange={() => {}} value={null} />
-            </div>
+          {items.map((item) => (
+            <Highlight active={itemId(item) === highlightId} key={itemId(item)}>
+            {item.kind === "field" ? (
+              <div className="min-w-0">
+                <FormFieldInput disabled field={item.field} onChange={() => {}} value={null} />
+              </div>
+            ) : item.key === "email" ? (
+              <label className="block">
+                <span className="mb-1 block text-label-sm font-semibold text-on-surface">
+                  {standardLabel(standard, "email")} <span className="text-error">*</span>
+                </span>
+                <input
+                  className="w-full cursor-not-allowed rounded-lg border border-outline-variant bg-surface-container-lowest px-3 py-1.5 text-body-sm text-on-surface placeholder:text-outline"
+                  disabled
+                  placeholder="e.g. alex.chen@example.com"
+                  type="email"
+                />
+                <span className="mt-1 block text-[11px] text-on-surface-variant">
+                  {standardHelp(standard, "email")}
+                </span>
+              </label>
+            ) : (
+              <div>
+                <p className="mb-1 text-label-sm font-semibold text-on-surface">
+                  {standardLabel(standard, "resume")} <span className="text-error">*</span>
+                </p>
+                <div className="rounded-lg border-2 border-dashed border-outline-variant bg-surface-bright p-3 text-center">
+                  <Icon className="mx-auto mb-1 block text-[22px] text-secondary" name="cloud_upload" />
+                  <span className="block text-label-sm font-medium text-on-surface">
+                    Drag & drop resume (PDF only, max 5 MB)
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-on-surface-variant">
+                    {standardHelp(standard, "resume")}
+                  </span>
+                </div>
+              </div>
+            )}
+            </Highlight>
           ))}
 
           <label className="flex cursor-not-allowed items-start gap-2 pt-1">
@@ -206,10 +240,29 @@ export function FormCandidatePreview({
       <div className="flex shrink-0 items-center gap-2 border-t border-outline-variant bg-surface-container-low p-3">
         <Icon className="shrink-0 text-[16px] text-secondary" name="info" />
         <span className="text-[11px] leading-tight text-on-surface-variant">
-          This is exactly what candidates see. Custom answers are for you; only the resume PDF is
-          scored by the AI.
+          Knock-out questions are checked first, wherever they sit. Collected answers are only for you. The AI scores the
+          resume against your requirements, using the description for context.
         </span>
       </div>
+    </div>
+  );
+}
+
+/** Outline the field being edited and keep it in view. */
+function Highlight({ active, children }: { active: boolean; children: ReactNode }) {
+  return (
+    <div
+      className={cn(
+        "-mx-2 rounded-lg px-2 py-1 transition-colors",
+        active ? "bg-secondary-fixed/40 ring-2 ring-secondary" : null,
+      )}
+      ref={(node) => {
+        if (active && node) {
+          node.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+        }
+      }}
+    >
+      {children}
     </div>
   );
 }

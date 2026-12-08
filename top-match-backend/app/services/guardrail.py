@@ -10,14 +10,16 @@ from app.core.protected_characteristics import (
     PROTECTED_CATEGORIES,
     ProtectedCategory,
 )
-from app.schemas.forms import FormField, condition_of
+from app.core.rich_text import html_to_text
+from app.schemas.forms import FormField, StandardFields, condition_of
 
 REQUIREMENTS_TARGET = "requirements"
+DESCRIPTION_TARGET = "description"
 
 
 @dataclass(frozen=True)
 class GuardrailViolation:
-    # A form field id, or "requirements" for the job's free-text requirements.
+    # A form field id, or "requirements" / "description" for the job's free text.
     target: str
     category: str
     message: str
@@ -80,3 +82,23 @@ def check_form_fields(fields: list[FormField]) -> list[GuardrailViolation]:
 
 def check_requirements(requirements: str) -> list[GuardrailViolation]:
     return _violations(REQUIREMENTS_TARGET, requirements, "The requirements text")
+
+
+def check_description(description: str) -> list[GuardrailViolation]:
+    """The description is public and reaches the model, so it follows the same rules."""
+    return _violations(DESCRIPTION_TARGET, html_to_text(description), "The job description")
+
+
+def check_standard_fields(standard: StandardFields | None) -> list[GuardrailViolation]:
+    """Recruiter wording for the email and resume fields follows the same rules."""
+    if standard is None:
+        return []
+    return [
+        violation
+        for key, config in (("email", standard.email), ("resume", standard.resume))
+        for violation in _violations(
+            key,
+            "\n".join(text for text in (config.label, config.help_text) if text),
+            config.label or f"The {key} field",
+        )
+    ]

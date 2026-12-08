@@ -41,7 +41,9 @@ export type ConditionPreset =
   | "notice_period"
   | "expected_salary"
   | "credential"
-  | "travel";
+  | "travel"
+  // Built by the recruiter: any condition type, any passing answers.
+  | "custom";
 
 export type ConditionImportance = "must" | "preferred" | "info";
 
@@ -61,8 +63,45 @@ export type JobCondition = {
   salary?: SalaryRange | null;
 };
 
+/** Email and resume: always on the form, always required. The recruiter picks where they sit
+ * and may reword them. `position` indexes the whole form (every field plus both of these). */
+export type StandardField = "email" | "resume";
+
+export type StandardFieldConfig = {
+  position: number;
+  // Null or blank means the default wording.
+  label?: string | null;
+  help_text?: string | null;
+};
+
+export type StandardFields = Record<StandardField, StandardFieldConfig>;
+
+export const DEFAULT_STANDARD_FIELDS: StandardFields = {
+  email: { position: 0 },
+  resume: { position: 1 },
+};
+
+export const STANDARD_FIELD_DEFAULTS: Record<StandardField, { label: string; help: string }> = {
+  email: {
+    label: "Email address",
+    help: "We use this to identify your application. No account is created.",
+  },
+  resume: {
+    label: "Resume",
+    help: "Scored by AI against the job requirements.",
+  },
+};
+
+export function standardLabel(standard: StandardFields, key: StandardField): string {
+  return standard[key].label?.trim() || STANDARD_FIELD_DEFAULTS[key].label;
+}
+
+export function standardHelp(standard: StandardFields, key: StandardField): string {
+  return standard[key].help_text?.trim() || STANDARD_FIELD_DEFAULTS[key].help;
+}
+
 export type GuardrailError = {
-  // A form field id, or "requirements".
+  // A form field id, "requirements", "description", "email" or "resume".
   target: string;
   category: string;
   message: string;
@@ -96,7 +135,7 @@ export type ChoiceFormField = FormFieldBase & {
   // Only dropdown and radio fields can be knockouts.
   knockout?: ChoiceKnockout | null;
   scoring?: ChoiceScoring | null;
-  // Only dropdown and radio fields can be job conditions.
+  // Checkboxes can only be custom preferred or info conditions.
   condition?: JobCondition | null;
 };
 
@@ -146,18 +185,6 @@ export const FORM_FIELD_TYPES: Array<{ type: FormFieldType; label: string; icon:
 export const MAX_WEIGHT = 10;
 
 export const YES_NO_OPTIONS = ["Yes", "No"];
-
-export function newYesNoKnockout(): ChoiceFormField {
-  return {
-    id: crypto.randomUUID(),
-    type: "radio",
-    label: "",
-    help_text: "",
-    required: true,
-    options: [...YES_NO_OPTIONS],
-    knockout: { reason: "", allowed_values: ["Yes"] },
-  };
-}
 
 export const MAX_FORM_FIELDS = 20;
 export const MAX_CONDITIONS = 10;

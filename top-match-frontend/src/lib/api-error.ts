@@ -4,6 +4,7 @@ import type { ApiErrorBody } from "@/types/api";
 import type { GuardrailError } from "@/types/forms";
 
 export const REQUIREMENTS_TARGET = "requirements";
+export const DESCRIPTION_TARGET = "description";
 
 export function getApiErrorMessage(error: unknown, fallback = "Something went wrong"): string {
   if (axios.isAxiosError<ApiErrorBody>(error)) {

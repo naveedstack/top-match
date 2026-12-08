@@ -6,10 +6,15 @@ import { AuthErrorBanner } from "@/components/auth/auth-error-banner";
 import { Icon } from "@/components/icon";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  RequirementsEditor,
+  parseRequirements,
+  serializeRequirements,
+} from "@/components/jobs/requirements-editor";
 import { RichTextEditor } from "@/components/ui/rich-text-editor";
-import { Textarea } from "@/components/ui/textarea";
 import { useUpdateJob } from "@/hooks/use-jobs";
 import {
+  DESCRIPTION_TARGET,
   REQUIREMENTS_TARGET,
   getApiErrorMessage,
   getApiGuardrailErrors,
@@ -29,7 +34,10 @@ export function JobEditPanel({ job, onClose }: JobEditPanelProps) {
   const updateJob = useUpdateJob(job.id);
   const [title, setTitle] = useState(job.title);
   const [description, setDescription] = useState(job.description);
-  const [requirements, setRequirements] = useState(job.requirements);
+  const [requirementItems, setRequirementItems] = useState<string[]>(() => {
+    const items = parseRequirements(job.requirements);
+    return items.length > 0 ? items : [""];
+  });
   const [titleError, setTitleError] = useState("");
   const [descriptionError, setDescriptionError] = useState("");
   const [requirementsError, setRequirementsError] = useState("");
@@ -48,7 +56,7 @@ export function JobEditPanel({ job, onClose }: JobEditPanelProps) {
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedTitle = title.trim();
-    const trimmedRequirements = requirements.trim();
+    const trimmedRequirements = serializeRequirements(requirementItems);
     let valid = true;
     setFormError("");
 
@@ -70,7 +78,7 @@ export function JobEditPanel({ job, onClose }: JobEditPanelProps) {
     }
 
     if (!trimmedRequirements) {
-      setRequirementsError("Requirements are required");
+      setRequirementsError("Add at least one requirement");
       valid = false;
     } else {
       setRequirementsError("");
@@ -88,10 +96,12 @@ export function JobEditPanel({ job, onClose }: JobEditPanelProps) {
       });
       onClose();
     } catch (error) {
+      const guardrail = getApiGuardrailErrors(error);
       setRequirementsError(
-        guardrailMessage(
-          getApiGuardrailErrors(error).filter((item) => item.target === REQUIREMENTS_TARGET),
-        ),
+        guardrailMessage(guardrail.filter((item) => item.target === REQUIREMENTS_TARGET)),
+      );
+      setDescriptionError(
+        guardrailMessage(guardrail.filter((item) => item.target === DESCRIPTION_TARGET)),
       );
       setFormError(getApiErrorMessage(error));
     }
@@ -144,20 +154,28 @@ export function JobEditPanel({ job, onClose }: JobEditPanelProps) {
             <RichTextEditor
               error={descriptionError}
               id="edit-job-description"
-              label="Job Overview & Responsibilities"
+              label="About the role"
               onChange={setDescription}
               required
               value={description}
             />
-            <Textarea
+            <RequirementsEditor
               error={requirementsError}
               id="edit-job-requirements"
-              label="Requirements & AI Evaluation Rubric"
-              onChange={(event) => setRequirements(event.target.value)}
-              required
-              rows={7}
-              value={requirements}
+              items={requirementItems}
+              label={
+                <>
+                  Requirements <span className="text-error" aria-hidden>*</span>
+                </>
+              }
+              onChange={(items) => {
+                setRequirementItems(items);
+                setRequirementsError("");
+              }}
             />
+            <p className="text-body-sm text-on-surface-variant">
+              Changing requirements affects only applicants scored from now on.
+            </p>
           </div>
 
           <div className="flex justify-end gap-space-sm border-t border-outline-variant bg-surface p-space-md">

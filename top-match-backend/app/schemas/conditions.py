@@ -23,6 +23,8 @@ type ConditionPreset = Literal[
     "expected_salary",
     "credential",
     "travel",
+    # Built by the recruiter: any question type, any passing answers.
+    "custom",
 ]
 type ConditionImportance = Literal["must", "preferred", "info"]
 type ScaleDirection = Literal["at_least", "at_most"]
@@ -42,6 +44,7 @@ ORDERED_SCALES: dict[ConditionPreset, tuple[tuple[str, ...], ScaleDirection]] = 
     "notice_period": (NOTICE_PERIODS, "at_most"),
 }
 
+# The field type each built-in preset uses. Custom conditions may use any condition type.
 PRESET_FIELD_TYPE: dict[ConditionPreset, Literal["number", "dropdown", "radio"]] = {
     "work_authorization": "radio",
     "location": "radio",

@@ -33,6 +33,13 @@ class Job(Base):
         default=list,
         server_default=text("'[]'::jsonb"),
     )
+    # StandardFields: where email and resume sit on the form (index among every field plus both
+    # of them) and optional wording for each.
+    standard_fields: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=lambda: {"email": {"position": 0}, "resume": {"position": 1}},
+        server_default=text("""'{"email": {"position": 0}, "resume": {"position": 1}}'::jsonb"""),
+    )
     status: Mapped[JobStatus] = mapped_column(
         Enum(
             JobStatus,

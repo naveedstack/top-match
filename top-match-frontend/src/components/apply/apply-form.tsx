@@ -25,7 +25,9 @@ import { applyPath } from "@/lib/apply-path";
 import { saveApplySession } from "@/lib/apply-session";
 import { cn } from "@/lib/cn";
 import { isValidEmail } from "@/lib/email";
+import { layoutItems } from "@/lib/form-layout";
 import { mimeForFile, validateAnswers, type FormAnswers } from "@/lib/form-validation";
+import { DEFAULT_STANDARD_FIELDS, standardHelp, standardLabel, type FormField } from "@/types/forms";
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
@@ -222,6 +224,28 @@ export function ApplyForm({ company, slug }: { company: string; slug: string }) 
   }
 
   const closed = job.status === "closed";
+  const standard = job.standard_fields ?? DEFAULT_STANDARD_FIELDS;
+
+  function renderField(field: FormField) {
+    return (
+      <div className="min-w-0" key={field.id}>
+        <FormFieldInput
+          error={fieldErrors[field.id]}
+          field={field}
+          onChange={(value) => {
+            setAnswers((current) => ({ ...current, [field.id]: value }));
+            setFieldErrors((current) => {
+              const next = { ...current };
+              delete next[field.id];
+              return next;
+            });
+          }}
+          value={answers[field.id]}
+        />
+      </div>
+    );
+  }
+
 
   return (
     <main className="flex min-h-[40rem] flex-col overflow-hidden rounded-xl border border-outline-variant bg-surface-container-lowest shadow-sm">
@@ -323,97 +347,96 @@ export function ApplyForm({ company, slug }: { company: string; slug: string }) 
           <form className="flex flex-col gap-space-lg" noValidate onSubmit={onSubmit}>
             {formError ? <AuthErrorBanner message={formError} /> : null}
 
-            <Input
-              autoComplete="email"
-              error={emailError}
-              helper="We use this to identify your application. No account is created."
-              id="candidate-email"
-              label="Email address"
-              onChange={(event) => setEmail(event.target.value)}
-              placeholder="you@example.com"
-              required
-              type="email"
-              value={email}
-            />
-
-            <div>
-              <p className="mb-1.5 block text-label-md font-medium text-on-surface">
-                Upload Resume{" "}
-                <span className="text-error" aria-hidden>
-                  *
-                </span>
-              </p>
-              <input
-                accept="application/pdf,.pdf"
-                className="sr-only"
-                onChange={onFileInput}
-                ref={fileInputRef}
-                type="file"
-              />
-              <button
-                className={cn(
-                  "w-full rounded-xl border-2 border-dashed bg-surface-bright px-space-lg py-space-xl text-center transition-colors",
-                  dragging ? "border-secondary" : "border-outline-variant hover:border-secondary",
-                )}
-                onClick={() => fileInputRef.current?.click()}
-                onDragLeave={() => setDragging(false)}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  setDragging(true);
-                }}
-                onDrop={onDrop}
-                type="button"
-              >
-                <div className="mx-auto mb-space-sm flex size-12 items-center justify-center rounded-full bg-surface-container">
-                  <Icon className="text-[24px] text-secondary" name="cloud_upload" />
-                </div>
-                <p className="text-label-lg text-on-surface">
-                  Drag and drop your resume here, or{" "}
-                  <span className="text-headline-sm text-secondary underline">browse files</span>
-                </p>
-                <p className="mt-1 text-body-sm text-outline">PDF only • Max 5 MB • Up to 5 pages</p>
-              </button>
-              {file ? (
-                <div className="mt-space-sm flex items-center justify-between rounded-lg border border-outline-variant bg-surface-container-low p-space-sm md:px-space-md">
-                  <div className="flex min-w-0 items-center gap-space-sm">
-                    <span className="flex size-8 shrink-0 items-center justify-center rounded bg-surface-container-highest text-secondary">
-                      <Icon className="text-[20px]" name="picture_as_pdf" />
-                    </span>
-                    <div className="min-w-0">
-                      <p className="truncate text-label-md text-on-surface">{file.name}</p>
-                      <p className="text-body-sm text-on-surface-variant">{formatFileSize(file.size)}</p>
-                    </div>
+            {layoutItems(job.form_fields ?? [], standard).map((item) => {
+              if (item.kind === "field") {
+                return renderField(item.field);
+              }
+              if (item.key === "email") {
+                return (
+                  <div key="email">
+                    <Input
+                      autoComplete="email"
+                      error={emailError}
+                      helper={standardHelp(standard, "email")}
+                      id="candidate-email"
+                      label={standardLabel(standard, "email")}
+                      onChange={(event) => setEmail(event.target.value)}
+                      placeholder="you@example.com"
+                      required
+                      type="email"
+                      value={email}
+                    />
                   </div>
-                  <button
-                    aria-label="Remove file"
-                    className="shrink-0 rounded p-1 text-outline hover:bg-surface-container hover:text-error"
-                    onClick={() => setFile(null)}
-                    type="button"
-                  >
-                    <Icon name="close" />
-                  </button>
-                </div>
-              ) : null}
-              {fileError ? <p className="mt-1 text-body-sm text-error">{fileError}</p> : null}
-            </div>
-
-            {(job.form_fields ?? []).map((field) => (
-              <div className="min-w-0" key={field.id}>
-                <FormFieldInput
-                  error={fieldErrors[field.id]}
-                  field={field}
-                  onChange={(value) => {
-                    setAnswers((current) => ({ ...current, [field.id]: value }));
-                    setFieldErrors((current) => {
-                      const next = { ...current };
-                      delete next[field.id];
-                      return next;
-                    });
-                  }}
-                  value={answers[field.id]}
-                />
-              </div>
-            ))}
+                );
+              }
+              return (
+                  <div key="resume">
+                    <p className="mb-1.5 block text-label-md font-medium text-on-surface">
+                      {standardLabel(standard, "resume")}{" "}
+                      <span className="text-error" aria-hidden>
+                        *
+                      </span>
+                    </p>
+                    <input
+                      accept="application/pdf,.pdf"
+                      className="sr-only"
+                      onChange={onFileInput}
+                      ref={fileInputRef}
+                      type="file"
+                    />
+                    <button
+                      className={cn(
+                        "w-full rounded-xl border-2 border-dashed bg-surface-bright px-space-lg py-space-xl text-center transition-colors",
+                        dragging ? "border-secondary" : "border-outline-variant hover:border-secondary",
+                      )}
+                      onClick={() => fileInputRef.current?.click()}
+                      onDragLeave={() => setDragging(false)}
+                      onDragOver={(event) => {
+                        event.preventDefault();
+                        setDragging(true);
+                      }}
+                      onDrop={onDrop}
+                      type="button"
+                    >
+                      <div className="mx-auto mb-space-sm flex size-12 items-center justify-center rounded-full bg-surface-container">
+                        <Icon className="text-[24px] text-secondary" name="cloud_upload" />
+                      </div>
+                      <p className="text-label-lg text-on-surface">
+                        Drag and drop your resume here, or{" "}
+                        <span className="text-headline-sm text-secondary underline">browse files</span>
+                      </p>
+                      <p className="mt-1 text-body-sm text-outline">PDF only • Max 5 MB • Up to 5 pages</p>
+                      {standard.resume.help_text?.trim() ? (
+                        <p className="mt-1 text-body-sm text-on-surface-variant">
+                          {standard.resume.help_text}
+                        </p>
+                      ) : null}
+                    </button>
+                    {file ? (
+                      <div className="mt-space-sm flex items-center justify-between rounded-lg border border-outline-variant bg-surface-container-low p-space-sm md:px-space-md">
+                        <div className="flex min-w-0 items-center gap-space-sm">
+                          <span className="flex size-8 shrink-0 items-center justify-center rounded bg-surface-container-highest text-secondary">
+                            <Icon className="text-[20px]" name="picture_as_pdf" />
+                          </span>
+                          <div className="min-w-0">
+                            <p className="truncate text-label-md text-on-surface">{file.name}</p>
+                            <p className="text-body-sm text-on-surface-variant">{formatFileSize(file.size)}</p>
+                          </div>
+                        </div>
+                        <button
+                          aria-label="Remove file"
+                          className="shrink-0 rounded p-1 text-outline hover:bg-surface-container hover:text-error"
+                          onClick={() => setFile(null)}
+                          type="button"
+                        >
+                          <Icon name="close" />
+                        </button>
+                      </div>
+                    ) : null}
+                    {fileError ? <p className="mt-1 text-body-sm text-error">{fileError}</p> : null}
+                  </div>
+              );
+            })}
 
             <div>
               <label className="flex cursor-pointer items-start gap-space-sm select-none" htmlFor={consentId}>

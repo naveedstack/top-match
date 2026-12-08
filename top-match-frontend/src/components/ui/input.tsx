@@ -8,6 +8,8 @@ type InputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "className"> & {
   helper?: string;
   trailing?: ReactNode;
   className?: string;
+  // Shown beside the label, e.g. an info tip.
+  labelExtra?: ReactNode;
 };
 
 export function Input({
@@ -18,6 +20,7 @@ export function Input({
   trailing,
   required,
   className,
+  labelExtra,
   ...props
 }: InputProps) {
   const generatedId = useId();
@@ -26,15 +29,18 @@ export function Input({
 
   return (
     <div className="min-w-0 max-w-full">
-      <label htmlFor={inputId} className="mb-1.5 block min-w-0 text-label-md font-medium break-words text-on-surface">
-        {label}
-        {required ? (
-          <span className="text-error" aria-hidden>
-            {" "}
-            *
-          </span>
-        ) : null}
-      </label>
+      <div className="mb-1.5 flex min-w-0 items-center gap-1">
+        <label htmlFor={inputId} className="block min-w-0 text-label-md font-medium break-words text-on-surface">
+          {label}
+          {required ? (
+            <span className="text-error" aria-hidden>
+              {" "}
+              *
+            </span>
+          ) : null}
+        </label>
+        {labelExtra}
+      </div>
       <div className="relative">
         <input
           id={inputId}

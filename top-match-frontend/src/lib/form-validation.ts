@@ -44,57 +44,75 @@ export function acceptForField(field: Extract<FormField, { type: "file" }>): str
   return parts.join(",");
 }
 
-export function validateFormFields(fields: FormField[]): string {
+/** A problem that blocks saving. `fieldId` is null for form-wide limits. */
+export type FieldIssue = { fieldId: string | null; message: string };
+
+/** Every problem in the form, each pinned to its field so the builder can show it in place. */
+export function formFieldIssues(fields: FormField[]): FieldIssue[] {
+  const issues: FieldIssue[] = [];
   const conditionCount = fields.filter(isConditionField).length;
   if (fields.length - conditionCount > MAX_FORM_FIELDS) {
-    return `A form can have at most ${MAX_FORM_FIELDS} custom questions`;
+    issues.push({ fieldId: null, message: `A form can have at most ${MAX_FORM_FIELDS} custom questions` });
   }
   if (conditionCount > MAX_CONDITIONS) {
-    return `A form can have at most ${MAX_CONDITIONS} job conditions`;
+    issues.push({ fieldId: null, message: `A form can have at most ${MAX_CONDITIONS} job conditions` });
   }
   const fileCount = fields.filter((field) => field.type === "file").length;
   if (fileCount > MAX_FILE_FIELDS) {
-    return `A form can have at most ${MAX_FILE_FIELDS} file fields`;
+    issues.push({ fieldId: null, message: `A form can have at most ${MAX_FILE_FIELDS} file fields` });
   }
   const ids = new Set<string>();
   for (const field of fields) {
     if (ids.has(field.id)) {
-      return "Field ids must be unique";
+      issues.push({ fieldId: null, message: "Field ids must be unique" });
     }
     ids.add(field.id);
-    if (!field.label.trim()) {
-      return "Every field needs a label";
-    }
-    if (field.type === "text") {
-      if (field.max_length < 1 || field.max_length > TEXT_MAX_LENGTH_CAP) {
-        return `Text max length must be between 1 and ${TEXT_MAX_LENGTH_CAP}`;
-      }
-    }
-    if (field.type === "number" && field.min != null && field.max != null && field.min > field.max) {
-      return "Number min must be less than or equal to max";
-    }
-    if (field.type === "dropdown" || field.type === "radio" || field.type === "checkboxes") {
-      const options = field.options.map((item) => item.trim()).filter(Boolean);
-      if (options.length < 2) {
-        return `${field.label || "A choice field"} needs at least two options`;
-      }
-      if (new Set(options).size !== options.length) {
-        return "Options must be unique";
-      }
-    }
-    if (field.type === "file" && field.accept.length === 0) {
-      return "A file field needs at least one allowed type";
-    }
-    const knockoutMessage = validateKnockout(field);
-    if (knockoutMessage) {
-      return knockoutMessage;
-    }
-    const conditionMessage = isConditionField(field) ? validateCondition(field) : "";
-    if (conditionMessage) {
-      return conditionMessage;
+    const message = fieldIssue(field);
+    if (message) {
+      issues.push({ fieldId: field.id, message });
     }
   }
-  return "";
+  return issues;
+}
+
+/** The first problem, or "" when the form can be saved. */
+export function validateFormFields(fields: FormField[]): string {
+  return formFieldIssues(fields)[0]?.message ?? "";
+}
+
+/** The first problem with one field, or "". */
+export function fieldIssue(field: FormField): string {
+  if (!field.label.trim()) {
+    return isConditionField(field) ? "Write the question candidates will answer" : "Every field needs a label";
+  }
+  if (field.type === "text") {
+    if (field.max_length < 1 || field.max_length > TEXT_MAX_LENGTH_CAP) {
+      return `Text max length must be between 1 and ${TEXT_MAX_LENGTH_CAP}`;
+    }
+  }
+  if (field.type === "number" && field.min != null && field.max != null && field.min > field.max) {
+    return "Number min must be less than or equal to max";
+  }
+  if (field.type === "dropdown" || field.type === "radio" || field.type === "checkboxes") {
+    const options = field.options.map((item) => item.trim());
+    if (options.some((item) => !item)) {
+      return `${field.label} has an empty option`;
+    }
+    if (options.length < 2) {
+      return `${field.label} needs at least two options`;
+    }
+    if (new Set(options).size !== options.length) {
+      return `${field.label} has the same option twice`;
+    }
+  }
+  if (field.type === "file" && field.accept.length === 0) {
+    return "A file field needs at least one allowed type";
+  }
+  const knockoutMessage = validateKnockout(field);
+  if (knockoutMessage) {
+    return knockoutMessage;
+  }
+  return isConditionField(field) ? validateCondition(field) : "";
 }
 
 function validateKnockout(field: FormField): string {

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ApplicationStatus, Recruiter, ScreeningPhase
 from app.schemas.applications import ExportRequest, LeaderboardResponse
 from app.schemas.jobs import (
+    JobCheckResponse,
     JobCreate,
     JobDetailResponse,
     JobListItemResponse,
@@ -21,6 +22,10 @@ from app.services import jobs as jobs_service
 async def create_job(db: AsyncSession, recruiter: Recruiter, body: JobCreate) -> JobResponse:
     job = await jobs_service.create_job(db, recruiter, body)
     return jobs_service.to_job_response(job, recruiter)
+
+
+def check_job(body: JobCreate) -> JobCheckResponse:
+    return jobs_service.check_job(body)
 
 
 async def list_jobs(db: AsyncSession, recruiter: Recruiter) -> list[JobListItemResponse]:

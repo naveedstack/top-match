@@ -1,4 +1,4 @@
-import type { FormField, FormWarning } from "@/types/forms";
+import type { FormField, FormWarning, GuardrailError, StandardFields } from "@/types/forms";
 
 export type JobStatus = "open" | "closed";
 
@@ -30,6 +30,8 @@ export type Job = {
   description: string;
   requirements: string;
   form_fields: FormField[];
+  // Custom questions shown before the email / resume field on the apply form.
+  standard_fields: StandardFields;
   company_slug: string;
   public_slug: string;
   public_url: string;
@@ -62,6 +64,7 @@ export type PublicJob = {
   description: string;
   requirements: string;
   form_fields: FormField[];
+  standard_fields: StandardFields;
   before_you_apply: string[];
   company_slug: string;
   status: JobStatus;
@@ -75,6 +78,7 @@ export type JobCreateRequest = {
   description: string;
   requirements: string;
   form_fields?: FormField[];
+  standard_fields?: StandardFields;
 };
 
 export type JobUpdateRequest = {
@@ -82,4 +86,11 @@ export type JobUpdateRequest = {
   description?: string;
   requirements?: string;
   form_fields?: FormField[];
+  standard_fields?: StandardFields;
+};
+
+/** What publishing would warn about (never blocks) and block. Nothing is saved. */
+export type JobCheckResult = {
+  form_warnings: FormWarning[];
+  guardrail_errors: GuardrailError[];
 };

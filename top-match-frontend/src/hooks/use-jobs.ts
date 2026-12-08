@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { closeJob, createJob, exportJob, getJob, getLeaderboard, getPublicJob, listJobs, updateJob } from "@/api/jobs";
+import { checkJob, closeJob, createJob, exportJob, getJob, getLeaderboard, getPublicJob, listJobs, updateJob } from "@/api/jobs";
 import { isNotFoundError } from "@/lib/api-error";
 import { queryKeys } from "@/lib/query-keys";
 import type { ExportRequest, LeaderboardQuery } from "@/types/applications";
@@ -69,6 +69,13 @@ export function useCreateJob() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.jobs.all });
     },
+  });
+}
+
+/** Preview the warnings and guardrail blocks a job would get, without saving it. */
+export function useCheckJob() {
+  return useMutation({
+    mutationFn: (body: JobCreateRequest) => checkJob(body),
   });
 }
 

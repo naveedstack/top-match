@@ -132,10 +132,13 @@ def _check_condition(
     """Importance decides the mechanism: must = knockout, preferred = scoring, info = neither."""
     if condition is None:
         return
-    if PRESET_FIELD_TYPE[condition.preset] != field_type:
-        raise ValueError(
-            f"{condition.preset} conditions must be {PRESET_FIELD_TYPE[condition.preset]} fields"
-        )
+    preset_type = PRESET_FIELD_TYPE.get(condition.preset)
+    if preset_type is not None and preset_type != field_type:
+        raise ValueError(f"{condition.preset} conditions must be {preset_type} fields")
+    if preset_type is None and condition.preset != "custom":
+        raise ValueError(f"{condition.preset} conditions are not supported on {field_type} fields")
+    if field_type == "checkboxes" and condition.importance == "must":
+        raise ValueError("multiple choice conditions can be preferred or info only, not must")
     expected = {"must": (True, False), "preferred": (False, True), "info": (False, False)}
     if (has_knockout, has_scoring) != expected[condition.importance]:
         raise ValueError(
@@ -264,10 +267,15 @@ class RadioFormField(KnockoutChoiceFormField):
 class CheckboxesFormField(ChoiceFormField):
     type: Literal["checkboxes"] = "checkboxes"
     scoring: ChoiceScoring | None = None
+    # Custom conditions only, and never must: a multiple-choice answer is scored, not knocked out.
+    condition: JobCondition | None = None
 
     @model_validator(mode="after")
     def check_scoring(self) -> CheckboxesFormField:
         self._check_option_scores(self.scoring)
+        _check_condition(
+            self.condition, self.type, has_knockout=False, has_scoring=self.scoring is not None
+        )
         return self
 
 
@@ -297,9 +305,9 @@ form_fields_adapter: TypeAdapter[list[FormField]] = TypeAdapter(list[FormField])
 
 
 def condition_of(field: FormField) -> JobCondition | None:
-    return (
-        field.condition if isinstance(field, (NumberFormField, KnockoutChoiceFormField)) else None
-    )
+    if isinstance(field, (NumberFormField, KnockoutChoiceFormField, CheckboxesFormField)):
+        return field.condition
+    return None
 
 
 def validate_form_fields(fields: list[FormField]) -> list[FormField]:
@@ -315,6 +323,51 @@ def validate_form_fields(fields: list[FormField]) -> list[FormField]:
     if file_count > MAX_FILE_FIELDS:
         raise ValueError(f"A form can have at most {MAX_FILE_FIELDS} file fields")
     return fields
+
+
+# Index of a standard field in the whole form: every custom field plus both standard fields.
+MAX_STANDARD_POSITION = MAX_FORM_FIELDS + MAX_CONDITIONS + 1
+
+
+class StandardFieldConfig(BaseModel):
+    """Where email or resume sits on the form, and optional wording that replaces the default.
+
+    Type, required-ness and (for the resume) PDF-only are fixed: the pipeline depends on them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    position: int = Field(ge=0, le=MAX_STANDARD_POSITION)
+    label: str | None = Field(default=None, max_length=LABEL_MAX)
+    help_text: str | None = Field(default=None, max_length=HELP_MAX)
+
+    @field_validator("label", "help_text")
+    @classmethod
+    def blank_is_default(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class StandardFields(BaseModel):
+    """Email first, then resume, unless the recruiter moves them. On a tie email comes first."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: StandardFieldConfig = Field(default_factory=lambda: StandardFieldConfig(position=0))
+    resume: StandardFieldConfig = Field(default_factory=lambda: StandardFieldConfig(position=1))
+
+    def clamped(self, field_count: int) -> StandardFields:
+        """Positions past the end of the form mean last."""
+        last = field_count + 1
+        return StandardFields(
+            email=self.email.model_copy(update={"position": min(self.email.position, last)}),
+            resume=self.resume.model_copy(update={"position": min(self.resume.position, last)}),
+        )
+
+
+def parse_standard_fields(raw: object) -> StandardFields:
+    return StandardFields.model_validate(raw or {})
 
 
 def dump_form_fields(fields: list[FormField]) -> list[dict[str, Any]]:

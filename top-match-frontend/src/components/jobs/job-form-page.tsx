@@ -2,10 +2,14 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { AuthErrorBanner } from "@/components/auth/auth-error-banner";
-import { FormBuilderWorkspace } from "@/components/forms/form-builder-workspace";
+import {
+  FormBuilderWorkspace,
+  OPEN_EDITOR_SELECTOR,
+  type BuilderDraft,
+} from "@/components/forms/form-builder-workspace";
 import { FormCandidatePreview } from "@/components/forms/form-candidate-preview";
 import { FormWorkspaceFrame } from "@/components/forms/form-workspace-frame";
 import { Icon } from "@/components/icon";
@@ -13,8 +17,14 @@ import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/auth-context";
 import { useJob, useUpdateJob } from "@/hooks/use-jobs";
 import { getApiErrorMessage, getApiGuardrailErrors, isNotFoundError } from "@/lib/api-error";
-import { validateFormFields } from "@/lib/form-validation";
-import type { FormField, GuardrailError } from "@/types/forms";
+import { finalizeFields, normalizeLegacyFields } from "@/lib/condition-presets";
+import { formFieldIssues } from "@/lib/form-validation";
+import {
+  DEFAULT_STANDARD_FIELDS,
+  type FormField,
+  type GuardrailError,
+  type StandardFields,
+} from "@/types/forms";
 import { totalApplications } from "@/types/jobs";
 
 function displayUrl(url: string): string {
@@ -28,15 +38,36 @@ export function JobFormPage({ jobId }: { jobId: string }) {
   const job = jobQuery.data;
   const updateJob = useUpdateJob(jobId);
   const [fields, setFields] = useState<FormField[] | null>(null);
-  const [fieldsError, setFieldsError] = useState("");
+  const [standardEdits, setStandardEdits] = useState<StandardFields | null>(null);
+  // The open field editor's unsaved state; null when no editor is open.
+  const [editorDraft, setEditorDraft] = useState<BuilderDraft | null>(null);
+  const [editorWarning, setEditorWarning] = useState("");
+  const [showIssues, setShowIssues] = useState(false);
+  // Set after a successful save, cleared by the next change.
+  const [saved, setSaved] = useState(false);
   const [formError, setFormError] = useState("");
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [savedWithWarnings, setSavedWithWarnings] = useState(false);
   const [blockedFields, setBlockedFields] = useState<GuardrailError[]>([]);
 
-  const draft = fields ?? job?.form_fields ?? [];
+  // Older jobs could put knockouts on plain questions; show those as custom conditions.
+  const formFields = fields ?? normalizeLegacyFields(job?.form_fields ?? []);
+  const standard = standardEdits ?? job?.standard_fields ?? DEFAULT_STANDARD_FIELDS;
+  const dirty = (fields !== null || standardEdits !== null || editorDraft !== null) && !saved;
+  const issues = showIssues ? formFieldIssues(finalizeFields(formFields)) : [];
   const locked = job?.form_locked ?? false;
+
+  useEffect(() => {
+    if (!dirty || locked) {
+      return;
+    }
+    function onBeforeUnload(event: BeforeUnloadEvent) {
+      event.preventDefault();
+    }
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty, locked]);
   const applicationCount = job ? totalApplications(job.application_counts) : 0;
 
   async function copyLink() {
@@ -59,15 +90,28 @@ export function JobFormPage({ jobId }: { jobId: string }) {
       router.push(`/jobs/${jobId}`);
       return;
     }
-    const message = validateFormFields(draft);
-    if (message) {
-      setFieldsError(message);
+    if (editorDraft) {
+      setEditorWarning("Finish the field you're editing first: save it, or cancel.");
+      document.querySelector(OPEN_EDITOR_SELECTOR)?.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
-    setFieldsError("");
+    const finalized = finalizeFields(formFields);
+    const found = formFieldIssues(finalized);
+    if (found.length > 0) {
+      setShowIssues(true);
+      const firstField = found.find((item) => item.fieldId)?.fieldId;
+      document
+        .querySelector(firstField ? `[data-field-id="${firstField}"]` : "form")
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     setFormError("");
     try {
-      const saved = await updateJob.mutateAsync({ form_fields: draft });
+      const saved = await updateJob.mutateAsync({
+        form_fields: finalized,
+        standard_fields: standard,
+      });
+      setSaved(true);
       if (saved.form_warnings.length > 0) {
         // Saved, but stay so the recruiter sees the warnings on the fields.
         setSavedWithWarnings(true);
@@ -126,17 +170,36 @@ export function JobFormPage({ jobId }: { jobId: string }) {
                 apply link.
               </p>
             ) : null}
+            <div>
+              <h1 className="text-headline-lg font-bold tracking-tight text-on-surface">
+                Screening &amp; application form
+              </h1>
+              <p className="mt-1 text-body-md text-on-surface-variant">
+                Knock-out questions are checked before the resume is read. Collected answers are
+                only for you.
+              </p>
+            </div>
             <FormBuilderWorkspace
               blocked={blockedFields}
               disabled={locked}
-              error={fieldsError}
-              fields={draft}
+              fields={formFields}
+              issues={issues}
               onChange={(next) => {
-                setFieldsError("");
                 setSavedWithWarnings(false);
+                setSaved(false);
                 setBlockedFields([]);
                 setFields(next);
               }}
+              onDraftChange={(next) => {
+                setEditorDraft(next);
+                setEditorWarning("");
+              }}
+              onStandardChange={(next) => {
+                setSaved(false);
+                setBlockedFields([]);
+                setStandardEdits(next);
+              }}
+              standard={standard}
               warnings={job.form_warnings}
             />
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-outline-variant pt-4">
@@ -146,7 +209,12 @@ export function JobFormPage({ jobId }: { jobId: string }) {
                   ? "This form is locked."
                   : "You can edit this until the first application arrives."}
               </p>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                {editorWarning ? (
+                  <span className="text-body-sm text-error" role="alert">
+                    {editorWarning}
+                  </span>
+                ) : null}
                 <Button onClick={() => router.push(`/jobs/${jobId}`)} type="button" variant="outline">
                   {locked ? "Close" : "Cancel"}
                 </Button>
@@ -165,7 +233,9 @@ export function JobFormPage({ jobId }: { jobId: string }) {
             <FormCandidatePreview
               companyName={user?.company_name}
               description={job.description}
-              fields={draft}
+              fields={editorDraft?.fields ?? formFields}
+              highlightId={editorDraft?.highlightId}
+              standard={editorDraft?.standard ?? standard}
               requirements={job.requirements}
               screeningDisclaimer={job.screening_disclaimer}
               title={job.title}

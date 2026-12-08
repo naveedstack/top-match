@@ -3,7 +3,7 @@
 import Placeholder from "@tiptap/extension-placeholder";
 import { EditorContent, useEditor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import { useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Icon } from "@/components/icon";
 import { cn } from "@/lib/cn";
@@ -17,6 +17,8 @@ type RichTextEditorProps = {
   placeholder?: string;
   required?: boolean;
   error?: string;
+  // Shown beside the label, e.g. an info tip.
+  labelExtra?: ReactNode;
 };
 
 export function RichTextEditor({
@@ -27,6 +29,7 @@ export function RichTextEditor({
   placeholder,
   required,
   error,
+  labelExtra,
 }: RichTextEditorProps) {
   const generatedId = useId();
   const editorId = id ?? generatedId;
@@ -80,19 +83,22 @@ export function RichTextEditor({
 
   return (
     <div className="min-w-0 max-w-full">
-      <label
-        className="mb-1.5 block min-w-0 text-label-md font-medium break-words text-on-surface"
-        htmlFor={editorId}
-        id={`${editorId}-label`}
-      >
-        {label}
-        {required ? (
-          <span className="text-error" aria-hidden>
-            {" "}
-            *
-          </span>
-        ) : null}
-      </label>
+      <div className="mb-1.5 flex min-w-0 items-center gap-1">
+        <label
+          className="block min-w-0 text-label-md font-medium break-words text-on-surface"
+          htmlFor={editorId}
+          id={`${editorId}-label`}
+        >
+          {label}
+          {required ? (
+            <span className="text-error" aria-hidden>
+              {" "}
+              *
+            </span>
+          ) : null}
+        </label>
+        {labelExtra}
+      </div>
       <div
         className={cn(
           "overflow-hidden rounded-md border bg-surface-container-lowest transition duration-150",

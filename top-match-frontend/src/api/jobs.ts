@@ -1,6 +1,14 @@
 import { api } from "@/lib/api";
 import type { ExportRequest, Leaderboard, LeaderboardQuery } from "@/types/applications";
-import type { Job, JobCreateRequest, JobDetail, JobListItem, JobUpdateRequest, PublicJob } from "@/types/jobs";
+import type {
+  Job,
+  JobCheckResult,
+  JobCreateRequest,
+  JobDetail,
+  JobListItem,
+  JobUpdateRequest,
+  PublicJob,
+} from "@/types/jobs";
 
 export async function listJobs(): Promise<JobListItem[]> {
   const { data } = await api.get<JobListItem[]>("/jobs");
@@ -14,6 +22,11 @@ export async function getJob(jobId: string): Promise<JobDetail> {
 
 export async function createJob(body: JobCreateRequest): Promise<Job> {
   const { data } = await api.post<Job>("/jobs", body);
+  return data;
+}
+
+export async function checkJob(body: JobCreateRequest): Promise<JobCheckResult> {
+  const { data } = await api.post<JobCheckResult>("/jobs/check", body);
   return data;
 }
 

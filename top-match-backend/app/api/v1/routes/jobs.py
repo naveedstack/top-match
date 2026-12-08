@@ -7,6 +7,7 @@ from app.api.v1.handlers.jobs import handler as job_handlers
 from app.models import ApplicationStatus, ScreeningPhase
 from app.schemas.applications import ExportRequest, LeaderboardResponse
 from app.schemas.jobs import (
+    JobCheckResponse,
     JobCreate,
     JobDetailResponse,
     JobListItemResponse,
@@ -21,6 +22,12 @@ router = APIRouter(tags=["jobs"])
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
 async def create_job(body: JobCreate, db: DbSession, recruiter: CurrentRecruiter) -> JobResponse:
     return await job_handlers.create_job(db, recruiter, body)
+
+
+@router.post("/jobs/check")
+async def check_job(body: JobCreate, recruiter: CurrentRecruiter) -> JobCheckResponse:
+    """Warnings and guardrail blocks the job would get if published now. Saves nothing."""
+    return job_handlers.check_job(body)
 
 
 @router.get("/jobs")
